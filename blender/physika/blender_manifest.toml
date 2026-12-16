@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "physika"
+version = "0.1.0"
+name = "Physika"
+tagline = "Simulation tools for Blender"
+maintainer = "Voyager"
+type = "add-on"
+blender_version_min = "4.5.0"
+license = ["SPDX:GPL-3.0-or-later"]
+platforms = ["macos-arm64", "linux-x64", "windows-x64"]
+wheels = ["./wheels/physika_api-0.1.0-py3-none-any.whl"]
+
+[permissions]
+files = "Stage cache files beside the scene and run the Jolt engine"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", ".DS_Store"]

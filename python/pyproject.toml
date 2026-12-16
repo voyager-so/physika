@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling==1.27.0", "tomli==2.2.1; python_version < '3.11'"]
+build-backend = "hatchling.build"
+
+[project]
+name = "physika"
+version = "0.1.0"
+description = "Install Physika and bake Blender rigid bodies headlessly"
+license = "(MIT OR Apache-2.0) AND GPL-3.0-or-later AND MIT AND Apache-2.0 AND BSD-3-Clause"
+requires-python = ">=3.10"
+readme = "README.md"
+
+[project.urls]
+Homepage = "https://github.com/voyager-so/physika"
+Source = "https://github.com/voyager-so/physika"
+Issues = "https://github.com/voyager-so/physika/issues"
+
+[project.scripts]
+physika = "physika_cli:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["physika_cli/__init__.py", "physika_cli/bridge.py"]
+
+[tool.hatch.build.hooks.custom]

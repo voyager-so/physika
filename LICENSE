@@ -1,0 +1,16 @@
+Physika is licensed in parts.
+
+The engine (engine/) and the physika command-line package (python/) are dual-licensed under the
+MIT licence (engine/LICENSE-MIT) or the Apache License, Version 2.0 (engine/LICENSE-APACHE), at
+your option.
+
+The Blender add-on (blender/physika/) is licensed under the GNU General Public License, version 3
+or any later version (blender/physika/LICENSE), as Blender requires of add-ons.
+
+The example scripts (examples/) are licensed under the MIT licence (engine/LICENSE-MIT).
+
+Everything else in this repository (build scripts, tests, documentation and the agent skill) is
+dual-licensed under the MIT licence or the Apache License, Version 2.0, at your option.
+
+The extension ZIPs and wheels bundle the add-on with the engine, so they carry both licences,
+together with the third-party code listed in engine/NOTICE.
