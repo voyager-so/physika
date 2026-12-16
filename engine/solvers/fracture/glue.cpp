@@ -18,11 +18,11 @@ void physika_candidate(ContactListener* listener, const Body& body, SubShapeID s
   if (listener) static_cast<physika::fracture::Glue*>(listener)->candidate(body.GetUserData(), sub);
 }
 void physika_resolved(ContactListener* listener, const Body& a, const Body& b, SubShapeID sub,
-                      Vec3 ra, Vec3 rb, Vec3 impulse) {
+                      Vec3 ra, Vec3 rb, Vec3 impulse, Vec3 normal, float approach) {
   auto& glue = *static_cast<physika::fracture::Glue*>(listener);
   auto first = glue.confirm(a.GetUserData());
-  glue.reaction(a, first, a.GetRotation().Conjugated() * ra, impulse, Vec3::sZero());
-  glue.reaction(b, sub, b.GetRotation().Conjugated() * rb, -impulse, Vec3::sZero());
+  glue.reaction(a, first, a.GetRotation().Conjugated() * ra, impulse, Vec3::sZero(), &b, Vec3::sZero(), -normal, 0, Vec3::sZero(), approach);
+  glue.reaction(b, sub, b.GetRotation().Conjugated() * rb, -impulse, Vec3::sZero(), &a, Vec3::sZero(), normal, 0, Vec3::sZero(), approach);
 }
 void physika_reaction(ContactListener* listener, const Body& body, SubShapeID sub, Vec3 r, Vec3 f, Vec3 m,
                       const Body& other, Vec3 point, Vec3 normal, float friction, Vec3 share) {
@@ -32,10 +32,10 @@ JPH_NAMESPACE_END
 
 namespace physika::fracture {
 using namespace JPH;
-Glue::Glue(PhysicsSystem& s, std::vector<BodyID>& i, const std::vector<BodyRec>& r, float step)
+Glue::Glue(PhysicsSystem& s, std::vector<BodyID>& i, const std::vector<PieceSetup>& r, float step)
     : sys(s), ids(i), records(r), dt(step) {}
 
-size_t Glue::assemble(std::vector<Joint>& joints, const std::unordered_map<std::string, size_t>& names,
+size_t Glue::assemble(std::vector<LinkSetup>& joints,
                       const MassFor& mass_for) {
   if (joints.empty()) return 0;
   // Exclude entire mechanisms if any endpoint needs a separate Jolt joint.
@@ -53,7 +53,7 @@ size_t Glue::assemble(std::vector<Joint>& joints, const std::unordered_map<std::
     if (records[i].sampled || records[i].locks) exclude(i);
   for (auto& j : joints)
     if (j.enabled) {
-      Index a = names.at(j.a), b = names.at(j.b);
+      Index a = j.a, b = j.b;
       auto &x = records[a], &y = records[b];
       if (j.type != "FIXED" || !j.breaking || !j.nocoll || x.kinematic || y.kinematic ||
           (x.recorded() && y.recorded() && x.mask != y.mask)) {
@@ -70,7 +70,7 @@ size_t Glue::assemble(std::vector<Joint>& joints, const std::unordered_map<std::
   auto& bi = sys.GetBodyInterfaceNoLock();
   for (auto& j : joints)
     if (j.enabled) {
-      Index a = names.at(j.a), b = names.at(j.b);
+      Index a = j.a, b = j.b;
       if (!records[a].recorded()) std::swap(a, b);
       if (!records[a].recorded() || excluded[a] || excluded[b]) continue;
       if (pieces.empty()) pieces.resize(n);
@@ -93,8 +93,8 @@ size_t Glue::assemble(std::vector<Joint>& joints, const std::unordered_map<std::
           }
           p.edges.push_back(bonds.size());
         }
-      bonds.push_back({a, b, j.break_force() * dt, Vec(j.xf.p[0], j.xf.p[1], j.xf.p[2])});
-      if (j.threshold == 0) pieces[a].zero = true;
+      bonds.push_back({a, b, j.break_force() * dt, Vec(j.xf.p[0], j.xf.p[1], j.xf.p[2]), size_t(&j - joints.data())});
+      if (j.force == 0) pieces[a].zero = true;
       j.enabled = 0;
     }
   if (!members.empty()) {
@@ -258,7 +258,7 @@ void Glue::build(const Set& part, const Body* parent) {
 }
 
 void Glue::pose(Index i, const Body& body, RVec3& p, Quat& q) const {
-  if (pieces.empty() || pieces[i].edges.empty() ||
+  if (i >= pieces.size() || pieces[i].edges.empty() ||
       body.GetShape() == pieces[i].rest.GetShape())
     return;
   Vec offset = (pieces[i].rest.mPosition - pieces[body.GetUserData()].rest.mPosition) -
@@ -394,7 +394,7 @@ void Glue::release() {
     budget.requested += h.release * h.normal;
     budget.cost += .5 * h.release * pieces[h.piece].share / records[h.piece].mass;
   }
-  // Scene order fixes the floating-point reduction across worker counts.
+  // RigidSetup order fixes the floating-point reduction across worker counts.
   for (auto& [i, before] : incoming) {
     auto& budget = incoming.at(root(i));
     if (budget.cost == 0) continue;
@@ -416,26 +416,26 @@ void Glue::release() {
 
 static dust::XYZ xyz(Vec3 v) { return {v.GetX(), v.GetY(), v.GetZ()}; }
 
-void Glue::enable_dust(const std::vector<Joint>& joints, const std::unordered_map<std::string, size_t>& names) {
+void Glue::enable_dust(const std::vector<LinkSetup>& joints) {
   resolved.resize(records.size());
   cast_shapes.resize(records.size());
   fragments.resize(records.size());
   for (const auto& j : joints)
     if (j.type == "FIXED" && j.enabled && j.breaking)
-      for (auto i : {names.at(j.a), names.at(j.b)})
+      for (auto i : {j.a, j.b})
         mark_fragment(i);
   sys.SetContactListener(this);
 }
 
 void Glue::fail(Index edge) {
   bonds[edge].live = false;
-  if (!fragments.empty()) {
+  {
     if (ruptures.size() >= event_limit) throw BudgetError("bake.events", 0, "dust exceeds 262144 ruptures, reduce the number of breakable bonds");
     ruptures.push_back(edge);
   }
 }
 
-void Glue::rupture(Vec point, Index i, Index j) {
+void Glue::rupture(Vec point, Index i, Index j, size_t link, bool emit, float impulse) {
   auto& locks = sys.GetBodyLockInterfaceNoLock();
   auto& a = *locks.TryGetBody(ids[i]);
   auto& b = *locks.TryGetBody(ids[j]);
@@ -443,8 +443,20 @@ void Glue::rupture(Vec point, Index i, Index j) {
   if (!records[i].recorded() || (records[j].recorded() && !records[i].chip_material))
     std::swap(i, j);
   Vec va = a.GetPointVelocity(point), vb = b.GetPointVelocity(point);
-  if (events.size() >= event_limit) throw BudgetError("bake.events", 0, "dust exceeds 262144 events per frame, reduce fragment count or stagger impacts across frames");
-  events.push_back({xyz(point), xyz((va + vb) * .5f), (va - vb).Length(), 1.f, -1, records[i].chip_material, step_end, i, j});
+  dust::Event event{xyz(point), xyz((va + vb) * .5f), (va - vb).Length(), 1.f, -1, records[i].chip_material};
+  event.a = i;
+  event.b = j;
+  event.link = link;
+  event.impulse = impulse;
+  event.relative = xyz(ids[i] == a.GetID() ? va-vb : vb-va);
+  emit_break(std::move(event), emit);
+}
+
+void Glue::emit_break(dust::Event event, bool emit) {
+  auto &out = emit ? events : reports;
+  if (out.size() >= event_limit) throw BudgetError("bake.events", 0, "dust exceeds 262144 events per frame, reduce fragment count or stagger impacts across frames");
+  event.birth = step_end;
+  out.push_back(std::move(event));
 }
 
 // Jolt calls these methods on pool threads. Report allocation failures
@@ -498,6 +510,8 @@ void Glue::OnContactAdded(const Body& a, const Body& b, const ContactManifold& m
       }
       dust::Event event{xyz(p), xyz((va + vb) * .5f), std::max(impact, scrape), amount,
                         impact, records[fragments[i] ? i : j].chip_material, step_start, i, j};
+      event.relative = xyz(va-vb);
+      event.normal = xyz(m.mWorldSpaceNormal);
       // A flush patch can seal its centroid. Distribute dust around
       // the rim without multiplying impact events or chip counts.
       // A two-sided sheet has no intrinsic outward direction. Take
@@ -533,13 +547,32 @@ void Glue::OnContactAdded(const Body& a, const Body& b, const ContactManifold& m
 }
 
 void Glue::reaction(const Body& body, SubShapeID sub, Vec r, Vec f, Vec spin,
-                    const Body* other, Vec point, Vec normal, float friction, Vec share) try {
+                    const Body* other, Vec point, Vec normal, float friction, Vec share, std::optional<float> cast_speed) try {
+  Index index = body.GetUserData();
+  if (records[index].impact && other && f.LengthSq() > 0) {
+    Index j = other->GetUserData();
+    // Discrete contacts use the incoming motion before gravity and support
+    // impulses. The cast solver supplies its own velocity immediately before
+    // resolution, after any earlier collisions in this step.
+    float approach = cast_speed ? *cast_speed :
+        (before[j].at(other->GetRotation() * point) - before[index].at(body.GetRotation() * r)).Dot(normal);
+    float pressure = f.Dot(normal);
+    if (approach > 0 && pressure > 0) {
+      float bounce = approach > sys.GetPhysicsSettings().mMinVelocityForRestitution ?
+          body.GetRestitution() * other->GetRestitution() : 0;
+      float work = .5f * pressure * approach / (1 + bounce);
+      std::lock_guard<std::mutex> lock(guard);
+      strikes.push_back({index, j, r + body.GetShape()->GetCenterOfMass(), normal, pressure,
+                         work * std::max(0.f, 1 - bounce*bounce),
+                         2 * other->GetShape()->GetLocalBounds().GetExtent().ReduceMax()});
+    }
+  }
   auto it = groups.find(body.GetUserData());
   if (it == groups.end()) return;
   // Use the same coplanarity tolerance as manifold generation. An
   // unloaded point further away is speculative. Velocity solves for
   // other contacts can still be in flight, so only read geometry here.
-  bool support = other && other->IsStatic() && body.IsDynamic() && it->second.size() > 1;
+  bool support = !cast_speed && other && other->IsStatic() && body.IsDynamic() && it->second.size() > 1;
   if (support && share == Vec::sZero()) {
     Vec gap = Vec(body.GetCenterOfMassPosition() - other->GetCenterOfMassPosition()) +
               (body.GetRotation() * r - other->GetRotation() * point);
@@ -896,6 +929,68 @@ int Glue::load(const Set& part) {
   return count;
 }
 
+void Glue::rebuild(const Set& dirty, bool restoring) {
+  auto& bi = sys.GetBodyInterfaceNoLock();
+  std::vector<std::vector<Set>> children;
+  for (Index root : dirty) {
+    if (pieces[root].pinned) --pinned_groups;
+    children.push_back(partition(groups.at(root)));
+    structures.erase(root);
+    groups.erase(root);
+  }
+  if (!restoring) release();
+  for (size_t k = 0; k < dirty.size(); ++k) {
+    Index root = dirty[k];
+    // Removing an active body deactivates it and clears both velocities.
+    Vec linear, angular;
+    bi.GetLinearAndAngularVelocity(ids[root], linear, angular);
+    bi.RemoveBody(ids[root]);
+    Body* parent = bi.UnassignBodyID(ids[root]);
+    parent->SetLinearVelocity(linear);
+    parent->SetAngularVelocity(angular);
+    for (auto& child : children[k]) build(child, parent);
+    bi.DestroyBodyWithoutID(parent);
+  }
+}
+
+void Glue::topology(core::Checkpoint& io) {
+  // Later authored edits can change eligibility for clustering at admission.
+  // Check the original bonds before interpreting any saved edge indices.
+  io.match(bonds.size());
+  for (auto& bond : bonds) io.match(bond.link);
+  io(split_log);
+}
+
+// Glue rebuilds and impact cuts share Jolt's body ID allocator. Each cut
+// appends records, so the record count orders both kinds of splits.
+void Glue::restore_splits(size_t& i) {
+  while (i < split_log.size() && split_log[i] == records.size()) {
+    ++i;
+    auto edges = split_log.at(i++);
+    while (edges--) {
+      auto& bond = bonds.at(split_log.at(i++));
+      core::Checkpoint::require(bond.live);
+      bond.live = false;
+    }
+    auto count = split_log.at(i++);
+    core::Checkpoint::require(count <= split_log.size() - i);
+    Set dirty(split_log.begin() + i, split_log.begin() + i + count);
+    for (auto root : dirty) core::Checkpoint::require(groups.count(root));
+    rebuild(dirty, true);
+    i += count;
+  }
+}
+
+void Glue::checkpoint(core::Checkpoint& io) {
+  for (auto& piece : pieces) {
+    io(piece.check_weight);
+    io(piece.zero);
+    io(piece.release);
+    io(piece.share);
+  }
+  io.array(fragments.data(), fragments.size());
+}
+
 int Glue::advance() {
   if (callback_error) std::rethrow_exception(callback_error);
   if (overflow) throw BudgetError("bake.events", 0, "dust exceeds 262144 events per frame, reduce fragment count or stagger impacts across frames");
@@ -924,32 +1019,19 @@ int Glue::advance() {
     }
     if (before != broken) dirty.push_back(root);
   }
-  auto& bi = sys.GetBodyInterfaceNoLock();
-  std::sort(dirty.begin(), dirty.end());
-  std::vector<std::vector<Set>> children;
-  for (Index root : dirty) {
-    if (pieces[root].pinned) --pinned_groups;
-    children.push_back(partition(groups.at(root)));
-    structures.erase(root);
-    groups.erase(root);
+  if (broken) {
+    std::sort(dirty.begin(), dirty.end());
+    split_log.push_back(Index(records.size()));
+    split_log.push_back(Index(ruptures.size()));
+    split_log.insert(split_log.end(), ruptures.begin(), ruptures.end());
+    split_log.push_back(Index(dirty.size()));
+    split_log.insert(split_log.end(), dirty.begin(), dirty.end());
+    rebuild(dirty, false);
   }
-  if (broken) release();
   hits.clear();
   exchanges.clear();
   incoming.clear();
   std::fill(resolved.begin(), resolved.end(), false);
-  for (size_t k = 0; k < dirty.size(); ++k) {
-    Index root = dirty[k];
-    // Removing an active body deactivates it and clears both velocities.
-    Vec linear, angular;
-    bi.GetLinearAndAngularVelocity(ids[root], linear, angular);
-    bi.RemoveBody(ids[root]);
-    Body* parent = bi.UnassignBodyID(ids[root]);
-    parent->SetLinearVelocity(linear);
-    parent->SetAngularVelocity(angular);
-    for (auto& child : children[k]) build(child, parent);
-    bi.DestroyBodyWithoutID(parent);
-  }
   for (Index e : ruptures) {
     auto& bond = bonds[e];
     auto& locks = sys.GetBodyLockInterfaceNoLock();
@@ -959,7 +1041,7 @@ int Glue::advance() {
     pose(bond.a, a, p, q);
     const auto& rest = pieces[bond.a].rest;
     Vec local = rest.mRotation.Conjugated() * (bond.anchor - rest.mPosition);
-    rupture(p + q * local, bond.a, bond.b);
+    rupture(p + q * local, bond.a, bond.b, bond.link, !fragments.empty());
   }
   ruptures.clear();
   return broken;

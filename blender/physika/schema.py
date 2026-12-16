@@ -7,10 +7,16 @@ from functools import wraps
 # Stable IDs in the private playback stream, independent of schema row order.
 PLAYBACK = ("concrete", "wood", "glass")
 # kg/m³ and nominal bond strength in Pa.
-FRACTURE = dict(concrete=(2350, 2e6), wood=(650, .6e6), glass=(2500, .25e6))
+FRACTURE = dict(concrete=(2350, 2e6), wood=(650, .6e6), glass=(2500, .25e6), stone=(2700, 4e6))
+SURFACE = dict(
+    concrete=dict(depth=.23, frequency=4., roughness=.62, grain=1.),
+    wood=dict(depth=.24, frequency=10., roughness=.36, grain=45.),
+    glass=dict(depth=.023, frequency=4., roughness=.28),
+    stone=dict(depth=.27, frequency=2.2, roughness=.48, grain=1.))
 DEFAULT = "concrete"
 CUT = dict(count=dict(default=32, min=2, max=50000), seed=dict(default=1, min=0, max=2147483647),
-           strength=dict(default=1, min=0))
+           strength=dict(default=1, min=0), detail=dict(default=None, min=0, max=6),
+           relief=dict(default=1., min=0., max=2.))
 AMOUNT = dict(unit="multiplier", min=0, max=100)
 TARGETS = ("Use a fractured source or rigid roots joined by enabled breakable Fixed constraints "
            "with a dynamic endpoint. Use the root for compound bodies.")
@@ -20,12 +26,14 @@ DEBRIS = dict(concrete=(.038, .74, .49, 12, .43, .31, .58),
 SMOKE = dict(concrete_dust=(.18, .16, 2.6), wood_dust=(.065, .28, 1.7), glass_dust=(.018, .55, .85))
 MODULES = {
     "debris": dict(
+        output="Each chip has a persistent ID in the take. Blender plays the chips from per-material PC2 mesh caches.",
         material=DEFAULT, inherit="physika_fracture_material",
         example='v.debris(wall, material="wood", amount=2)',
         parameters=dict(amount=AMOUNT),
         units=dict(length="m", width="ratio", thickness="ratio", count="chips", launch="ratio",
                    restitution="ratio", friction="ratio"), profiles=DEBRIS),
     "smoke": dict(
+        output="CPU dust emits at breaks and impacts. Each record produces a density grid for OpenVDB playback.",
         material="concrete_dust", cells=20,
         example='v.smoke(wall, material="glass_dust", voxel=0.05)',
         parameters=dict(amount=AMOUNT, voxel=dict(unit="m", min=.01, max=1),
@@ -44,10 +52,15 @@ for kind, spec in MODULES.items():
                                   f"divided by {spec['cells']}, clamped to the voxel range.")
 
 
+def playback_material(material):
+    return "concrete" if material == "stone" else material
+
+
 def defaults(kind, obj):
     spec = MODULES[kind]
     if "inherit" in spec:
-        return obj.get(spec["inherit"], spec["material"]), {}
+        material = obj.get(spec["inherit"], spec["material"])
+        return playback_material(material), {}
     p = spec["parameters"]["voxel"]
     return spec["material"], dict(voxel=min(p["max"], max(p["min"], max(obj.dimensions) / spec["cells"])))
 
@@ -81,12 +94,17 @@ class UnsupportedModule(Error, AttributeError):
 @public("help", "Pass a module name.")
 def help(module):
     if module == "fracture":
-        return dict(ok=True, module=module, material=DEFAULT, parameters=deepcopy(CUT),
+        return dict(ok=True, module=module, material=DEFAULT, parameters=dict(deepcopy(CUT), mode=dict(default="precut", choices=["precut", "impact"]),
+                                    min_size=dict(default=.05, unit="m")),
                     example='v.fracture(wall, material="concrete", count=200, seed=1)',
+                    modes=dict(precut="Use count to create bonded pieces immediately. "
+                                        "Only precut supports detail and relief for rendered cuts.",
+                               impact="Omit count. Collisions can split the intact mesh during bake. "
+                                      "Minimum piece volume is min_size ** 3 in cubic metres."),
                     mass="Leave the mesh without a rigid body to use preset density. An existing active "
                          "rigid body's mass (even the default 1 kg) is split among pieces by volume.",
                     units=dict(density="kg/m³", stress="Pa"),
-                    presets={k: dict(density=d, stress=s) for k, (d, s) in FRACTURE.items()})
+                    presets={k: dict(density=d, stress=s, **SURFACE[k]) for k, (d, s) in FRACTURE.items()})
     if not isinstance(module, str) or module not in MODULES:
         raise UnsupportedModule(str(module), "unsupported", f"Unsupported module {module}.",
                     "Choose " + " or ".join((*MODULES, "fracture")) + ".")
@@ -119,6 +137,44 @@ def expand(kind, material, overrides):
     return values
 
 
+def bad(kind, message):
+    return Error(kind, "bad_target", message, "Use unique editable meshes in the active scene.", path="targets")
+
+
+def declare(rows, names, sources, kind, objects, name, material, overrides):
+    """Resolve defaults and upsert the record after validating host targets."""
+    first = objects[0]
+    implicit = name is None
+    if implicit:
+        name = first.name
+    if not isinstance(name, str) or not name.strip():
+        raise Error(kind, "invalid_name", "Empty or invalid name.", "Use a nonempty string.", path="name")
+    preset, params = defaults(kind, first)
+    if material is None:
+        material = preset
+    values = expand(kind, material, {**params, **overrides})
+    if len(set(objects)) != len(objects):
+        raise bad(kind, "Duplicate source.")
+    resolve = sources(len(objects))
+    keys = [resolve(o) for o in objects]
+    if implicit:
+        previous = names.get(kind + ":" + keys[0])
+        used = {r["name"] for r in rows if r["kind"] == kind}
+        if any(r["kind"] == kind and r["name"] == previous and r["targets"][0] == keys[0] for r in rows):
+            name = previous
+        elif name in used:
+            name = next(f"{first.name}.{i:03}" for i in range(1, len(used)+1)
+                        if f"{first.name}.{i:03}" not in used)
+    row = dict(kind=kind, name=name, targets=keys, material=material, **values)
+    for i, old in enumerate(rows):
+        if (old["kind"], old["name"]) == (kind, name):
+            rows[i] = row
+            break
+    else:
+        rows.append(row)
+    return row
+
+
 def validate_rows(rows, *, require_resolution=True):
     if not isinstance(rows, list):
         raise ValueError
@@ -140,11 +196,11 @@ def validate_rows(rows, *, require_resolution=True):
     return rows
 
 
-@public("inspect", "Supply a version 1 manifest with objects and intent.")
+@public("inspect", "Supply a version 2 manifest with objects and intent.")
 def inspect(manifest):
     """Inspect intent without loading geometry or requiring Blender."""
-    if not isinstance(manifest, dict) or type(manifest.get("physika")) is not int or manifest["physika"] != 1:
-        raise Error("inspect", "unsupported", "Unknown manifest version.", "Use physika=1.", path="physika")
+    if not isinstance(manifest, dict) or type(manifest.get("physika")) is not int or manifest["physika"] != 2:
+        raise Error("inspect", "unsupported", "Unknown manifest version.", "Use physika=2.", path="physika")
     try:
         if not isinstance(manifest["objects"], list):
             raise ValueError
@@ -170,6 +226,8 @@ def markdown():
         yield f"`{spec['example']}`"
         yield ""
         yield spec["targets"]
+        yield ""
+        yield spec["output"]
         yield ""
         yield "Presets include " + ", ".join(spec["presets"]) + ". " + spec["default_source"]
         yield ""

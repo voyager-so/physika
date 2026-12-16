@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(physika_abc LANGUAGES CXX)
+find_package(Alembic CONFIG REQUIRED)
+add_executable(physika-abc main.cpp)
+target_compile_features(physika-abc PRIVATE cxx_std_17)
+target_link_libraries(physika-abc PRIVATE Alembic::Alembic)
+install(TARGETS physika-abc RUNTIME DESTINATION bin)

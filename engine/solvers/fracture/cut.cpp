@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include <manifold/manifold.h>
+#include "impact.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <queue>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -136,7 +140,51 @@ static Cell cell(const Manifold& envelope, const Sites& tree, int i, double eps)
   return {piece, std::move(cuts)};
 }
 
-static void emit(const Manifold& solid, const Cell& cell, int i, double eps, uint32_t source) {
+// Independent clips can land just across a float rounding boundary. Share
+// the original double coordinate before Blender converts either side. Search
+// across bin edges, but never snap to the grid or merge a pair within a cell.
+struct Corners {
+  using Key = std::array<long long, 3>;
+  struct Entry {
+    vec3 point;
+    int last;
+  };
+  vec3 origin;
+  double bin;
+  std::multimap<Key, Entry> points;
+
+  using Positions = std::set<std::array<double, 3>>;
+
+  vec3 share(vec3 p, int piece, const Positions& original) {
+    const double tolerance = bin * .001;  // one tenth of the clipping threshold
+    auto key = [&](vec3 q) {
+      Key k;
+      for (int i = 0; i < 3; ++i) k[i] = std::llround((q[i] - origin[i]) / bin);
+      return k;
+    };
+    Key lo = key(p - vec3(tolerance)), hi = key(p + vec3(tolerance));
+    for (auto x = lo[0]; x <= hi[0]; ++x)
+      for (auto y = lo[1]; y <= hi[1]; ++y)
+        for (auto z = lo[2]; z <= hi[2]; ++z) {
+          auto [first, end] = points.equal_range(Key{x, y, z});
+          for (; first != end; ++first) {
+            auto& entry = first->second;
+            auto q = entry.point;
+            // Reserve exact matches before borrowing a nearby coordinate.
+            if (entry.last != piece && length(q - p) <= tolerance &&
+                (length(q - p) == 0 || !original.count({q.x, q.y, q.z}))) {
+              entry.last = piece;
+              return entry.point;
+            }
+          }
+        }
+    points.emplace(key(p), Entry{p, piece});
+    return p;
+  }
+};
+
+static void emit(const Manifold& solid, const Cell& cell, int i, double eps, uint32_t source,
+                 Corners& corners) {
   Manifold piece = solid ^ cell.region;
   if (piece.Status() != Manifold::Error::NoError) throw std::runtime_error("source clipping failed");
   if (piece.Volume() <= 0) return;
@@ -144,7 +192,15 @@ static void emit(const Manifold& solid, const Cell& cell, int i, double eps, uin
   if (piece.Decompose().size() != 1)
     throw std::runtime_error("disconnected cell: separate loose parts or use more sites");
   std::cout << "piece " << i << " " << piece.Volume() << " " << mesh.NumVert();
-  for (double x : mesh.vertProperties) std::cout << " " << x;
+  Corners::Positions original;
+  for (size_t k = 0; k < mesh.NumVert(); ++k) {
+    auto p = mesh.GetVertPos(k);
+    original.insert({p.x, p.y, p.z});
+  }
+  for (size_t k = 0; k < mesh.NumVert(); ++k) {
+    auto p = corners.share(mesh.GetVertPos(k), i, original);
+    std::cout << " " << p.x << " " << p.y << " " << p.z;
+  }
   for (size_t r = 0; r < mesh.runOriginalID.size(); ++r)
     for (size_t k = mesh.runIndex[r]; k < mesh.runIndex[r + 1]; k += 3) {
       int triangle = mesh.runOriginalID[r] == source ? int(mesh.faceID[k / 3]) : -1;
@@ -211,6 +267,7 @@ int cut() {
   // Sibling windows overlap. Pad them so their artificial caps can never
   // contribute a face to a final piece, even for through-pane cuts.
   double eps = length(span) * 1e-8;
+  Corners corners{box.min, eps, {}};
   vec3 pad(16 * eps);
   auto envelope = Manifold::Cube(span + 2. * pad).Translate(box.min - pad);
   std::vector<Cell> cells(count);
@@ -227,7 +284,7 @@ int cut() {
     auto& node = tree.nodes[index];
     if (!parent.BoundingBox().DoesOverlap(node.bounds)) return;
     if (node.site >= 0) {
-      emit(parent, cells[node.site], node.site, eps, source);
+      emit(parent, cells[node.site], node.site, eps, source, corners);
       return;
     }
     Manifold local = parent;
@@ -242,5 +299,141 @@ int cut() {
   };
   visit(visit, int(tree.nodes.size()) - 1, solid);
   return 0;
+}
+
+// Use one ID for the input, including previously cut faces. Resolve the
+// immediate parent triangle through the provenance table after every clip.
+static Manifold manifold_of(const Solid &s, uint32_t id) {
+  MeshGL64 m;
+  m.vertProperties = s.xyz;
+  m.triVerts = s.triangles;
+  m.runIndex = {0, m.triVerts.size()};
+  m.runOriginalID = {id};
+  m.faceID.resize(s.source.size());
+  std::iota(m.faceID.begin(), m.faceID.end(), 0);
+  return Manifold(m);
+}
+
+void validate(const Part &s) {
+  size_t nv = s->xyz.size()/3, nt = s->triangles.size()/3;
+  if (!(s->minimum > 0 && s->stress >= 0 && s->toughness >= 0) ||
+      !std::isfinite(s->minimum + s->stress + s->toughness) ||
+      nv < 4 || nt < 4 || nv > 10000000 || nt > 20000000)
+    throw std::runtime_error("invalid impact material or mesh size");
+  s->source.resize(nt);
+  std::iota(s->source.begin(), s->source.end(), 0);
+  for (auto x : s->xyz)
+    if (!(std::abs(x) <= 1e9)) throw std::runtime_error("invalid impact vertex");
+  for (auto i : s->triangles)
+    if (i >= nv) throw std::runtime_error("invalid impact triangle");
+  auto solid = manifold_of(*s, Manifold::ReserveIDs(1));
+  if (solid.Status() != Manifold::Error::NoError || !((s->volume = solid.Volume()) > 0) ||
+      solid.Decompose().size() != 1) throw std::runtime_error("impact needs one closed outward solid");
+}
+
+bool Solid::fails(double impulse, double energy, double width) const {
+  // A narrow striker loads a smaller section. A broad support loads
+  // the body's own nominal section, as with a whole slab landing flat.
+  double edge = std::min(width, std::cbrt(volume));
+  double floor = minimum * minimum * minimum;
+  return volume >= 2 * floor && impulse * 240 >= stress * edge * edge &&
+         energy > toughness * minimum * minimum + .05 * stress * floor;
+}
+
+std::vector<Part> partition(const Solid &s, std::array<double, 3> hit, double energy) {
+  double floor = s.minimum * s.minimum * s.minimum;
+  // New surface costs work per square metre. Share the budget between
+  // the crater skin and radial cuts, stopping at the requested resolution.
+  double area = energy / std::max(s.toughness, 1e-20);
+  // Crushing also consumes bulk work. Integrate a triangular stress
+  // response through 10% compression over a hemispherical damage zone.
+  constexpr double pi = 3.141592653589793;
+  double skin = std::sqrt(area / (12*pi));
+  double bulk = std::cbrt(energy / (2*pi/3 * .05 * std::max(s.stress, 1e-20)));
+  double radius = std::max(1.4*s.minimum, std::min(skin, bulk));
+  auto id = Manifold::ReserveIDs(1);
+  auto solid = manifold_of(s, id);
+  auto box = solid.BoundingBox();
+  auto span = box.Size();
+  double eps = length(span) * 1e-8;
+  vec3 pad(16 * eps);
+  auto envelope = Manifold::Cube(span + 2. * pad).Translate(box.min - pad);
+  std::mt19937 rng(s.seed);
+  vec3 center(hit[0],hit[1],hit[2]);
+  radius = std::min(radius, 2*length(span) + length(center-box.min));
+  auto tool = Manifold::Sphere(radius, 12).Translate(center);
+  auto [core, shell] = solid.Split(tool);
+  if (core.Status() != Manifold::Error::NoError || shell.Status() != Manifold::Error::NoError)
+    throw std::runtime_error("crater clipping failed");
+  if (core.Volume() < floor) return {};
+  auto rest = shell.Decompose();
+  // A near-through cut can isolate tiny corners. Include those in
+  // the material to repartition, so a stronger hit cannot leave an
+  // otherwise breakable body intact just because of a sliver.
+  auto undersize = [&](auto &p){ return p.Volume() < floor; };
+  if (!rest.empty() && std::all_of(rest.begin(), rest.end(), undersize)) {
+    rest.clear();
+    core = solid;
+  }
+  // Never cut away a viable remnant just to absorb a disconnected
+  // sliver. Decline cuts that cannot respect the requested resolution.
+  if (std::any_of(rest.begin(), rest.end(), undersize)) return {};
+  double extent = std::cbrt(core.Volume());
+  int count = int(std::min({24., std::floor(core.Volume()/floor),
+                            2. + std::floor(std::sqrt(area)/(2*extent))}));
+  std::vector<vec3> sites{center};
+  // Sample the actual cut surface so thin walls and hollow objects do
+  // not waste most seeds on empty space.
+  auto vertices = core.GetMeshGL64().vertProperties;
+  for (int i = 1; i < count; ++i) {
+    size_t j = 3*(rng() % (vertices.size()/3));
+    vec3 p(vertices[j], vertices[j+1], vertices[j+2]);
+    sites.push_back(center + (.45 + .55 * (rng()/4294967296.)) * (p-center));
+  }
+  // Absorb tiny cells by repartitioning just the excavated material.
+  // Never discard a chip or leave a hole.
+  while (!sites.empty()) {
+    Sites tree(sites, vec3(1.));
+    std::vector<Part> result;
+    double volume = 0;
+    for (int i = -1; i < int(sites.size()); ++i) {
+      auto clipped = i < 0 ? shell : sites.size() == 1 ? core : core ^ cell(envelope, tree, i, eps).region;
+      if (clipped.Status() != Manifold::Error::NoError) throw std::runtime_error("impact clipping failed");
+      auto parts = i < 0 ? rest : clipped.Decompose();
+      if (i < 0 && parts.empty()) continue;
+      if (parts.empty() || std::any_of(parts.begin(), parts.end(), [&](auto &p){ return p.Volume() < floor; })) {
+        // Keep the impact anchor. Expand a small contact cell by
+        // absorbing its nearest neighbour instead of deleting the anchor.
+        if (sites.size() == 1) return {};
+        auto discard = sites.begin() + i;
+        if (!i) discard = std::min_element(sites.begin()+1, sites.end(), [&](auto a, auto b) {
+          return length(a - sites.front()) < length(b - sites.front());
+        });
+        sites.erase(discard);
+        result.clear();
+        break;
+      }
+      for (auto &p : parts) {
+        auto child = std::make_shared<Solid>();
+        child->remainder = i < 0;
+        child->minimum = s.minimum;
+        child->stress = s.stress;
+        child->toughness = s.toughness;
+        child->seed = rng();
+        volume += child->volume = p.Volume();
+        auto mesh = p.GetMeshGL64();
+        for (size_t r = 0; r < mesh.runOriginalID.size(); ++r)
+          for (size_t k = mesh.runIndex[r]; k < mesh.runIndex[r+1]; k += 3)
+            child->source.push_back(mesh.runOriginalID[r] == id ? s.source.at(mesh.faceID[k/3]) : -1);
+        child->xyz = std::move(mesh.vertProperties);
+        child->triangles = std::move(mesh.triVerts);
+        result.push_back(std::move(child));
+      }
+    }
+    if (result.empty()) continue;
+    if (std::abs(volume - s.volume) > s.volume * 1e-5) throw std::runtime_error("impact volume mismatch");
+    return result;
+  }
+  return {};
 }
 }  // namespace physika::fracture

@@ -1,23 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Physika engine text format. Names are whitespace-free numeric IDs. MESH adds a flat
-sequence of local triangles (9 floats each, winding preserved) to the body
-line. Round primitives keep their local dimensions and separate axis scales.
-"""
+"""Sample evaluated Blender data into Physika intent 2."""
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from heapq import merge
-from itertools import chain
+from functools import cache
 from math import isfinite
 import os
 from pathlib import Path
 import shutil
-import tempfile
 
 import bpy
 import numpy as np
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 
-from .records import lower
+from .intent_v2 import Writer
+from .records import validate_targets
 from .schema import Error
 
 
@@ -31,7 +27,9 @@ def mib(size):
 
 
 def bake_sizes(frames, slots, recorded):
-    motion = 8 + 28 * frames * recorded
+    # Estimate dense P and orient columns. Deduplication and additional
+    # published columns determine the take's actual size.
+    motion = 28 * frames * recorded
     cache = frames * (22 + 28 * slots)
     # Only count dense buffers that coexist during native cache import.
     # Scene evaluation, solver and animation memory depend on content.
@@ -74,6 +72,10 @@ def physical_memory():
 def check_resources(path, frames, slots, recorded):
     motion, cache, need = bake_sizes(frames, slots, recorded)
     check_disk(path, motion, cache)
+    check_memory(need)
+
+
+def check_memory(need):
     physical = physical_memory()
     if physical > 0 and need > physical:
         raise Error("bake", "memory",
@@ -100,29 +102,43 @@ TRANSFORMS = {
 }
 
 
+def animation_owners():
+    # Walk Main directly, including unused IDs and embedded animation owners.
+    # Building the full reverse reference graph is unnecessary here.
+    for prop in bpy.data.bl_rna.properties:
+        # all_ids is the aggregate of the typed collections on newer Blender.
+        if prop.type != 'COLLECTION' or prop.identifier == 'all_ids':
+            continue
+        if prop.identifier == "objects":
+            yield from (o for o in bpy.data.objects if o.animation_data)
+            continue
+        for owner in getattr(bpy.data, prop.identifier):
+            yield owner
+            yield getattr(owner, "node_tree", None)
+            if isinstance(owner, bpy.types.Scene):
+                yield owner.collection
+
+
 def transform_animation():
     """Return local transform targets, or None if we need the full graph."""
     if bpy.app.handlers.frame_change_pre or bpy.app.handlers.frame_change_post:
         return None
     targets = {}
-    # user_map includes unused IDs too. Embedded IDs have no Main list.
-    for owner in bpy.data.user_map():
-        for block in (owner, getattr(owner, "node_tree", None),
-                      owner.collection if isinstance(owner, bpy.types.Scene) else None):
-            ad = getattr(block, "animation_data", None)
-            if not ad:
-                continue
-            if ad.drivers or ad.nla_tracks:
-                return None
-            if not ad.action:
-                continue
-            if (not isinstance(block, bpy.types.Object) or not ad.action_slot or
-                    len(ad.action.layers) != 1 or len(ad.action.layers[0].strips) != 1):
-                return None
-            bag = action_get_channelbag_for_slot(ad.action, ad.action_slot)
-            if not bag or any(fc.data_path not in TRANSFORMS for fc in bag.fcurves):
-                return None
-            targets[block] = {fc.data_path for fc in bag.fcurves}
+    for block in animation_owners():
+        ad = getattr(block, "animation_data", None)
+        if not ad:
+            continue
+        if ad.drivers or ad.nla_tracks:
+            return None
+        if not ad.action:
+            continue
+        if (not isinstance(block, bpy.types.Object) or not ad.action_slot or
+                len(ad.action.layers) != 1 or len(ad.action.layers[0].strips) != 1):
+            return None
+        bag = action_get_channelbag_for_slot(ad.action, ad.action_slot)
+        if not bag or any(fc.data_path not in TRANSFORMS for fc in bag.fcurves):
+            return None
+        targets[block] = {fc.data_path for fc in bag.fcurves}
     return targets
 
 
@@ -141,29 +157,45 @@ def validate(sc, bodies, constraints, warnings, targets):
         warnings["split impulse ignored"].append(sc.name)
     dynamic, observed, rescaled, parented = [], [], [], []
     recorded = 0
+    plain = True
     for o in bodies:
         rb = o.rigid_body
         active = rb.type == 'ACTIVE'
+        kinematic = rb.kinematic
         if active:
             dynamic.append(o)
-            if targets is not None and not rb.kinematic:
+            if targets is not None and not kinematic:
                 recorded += 1
-        if o.parent:
+        parent = o.parent
+        if parent:
             parented.append(o)
+        constraints_present = bool(o.constraints)
+        modifiers = o.modifiers
+        if constraints_present:
+            plain = False
         # Watch scale only where the transform can change. Animated or
         # frozen bodies also need a pose even if that pose is constant.
-        if (targets is None or o.constraints or (o.parent and varies(o, targets))
-                or {"scale", "delta_scale"}.intersection(targets.get(o, ()))):
+        if (targets is None or constraints_present or (parent and varies(o, targets))
+                or (o in targets and not {"scale", "delta_scale"}.isdisjoint(targets[o]))):
             rescaled.append(o)
             observed.append(o)
-        elif rb.kinematic or (active and not rb.enabled):
+        elif kinematic or (active and not rb.enabled):
             observed.append(o)
         shape = rb.collision_shape
         primitive = shape in {'BOX', 'SPHERE', 'CAPSULE', 'CYLINDER'}
-        if shape == 'MESH' and rb.use_deform and rb.type == 'ACTIVE':
+        if shape == 'MESH' and rb.use_deform:
+            plain = False
+        if shape == 'MESH' and rb.use_deform and active:
             raise ValueError(f"{o.name}: deforming active triangle mesh requires moving concave collisions")
         # Collision configures interactions with other simulations without changing vertices.
-        modified = any(m.show_viewport and m.type != 'COLLISION' for m in o.modifiers)
+        modified = False
+        if modifiers:
+            for modifier in modifiers:
+                if modifier.show_viewport:
+                    plain = False
+                    if modifier.type != 'COLLISION':
+                        modified = True
+                        break
         if not (shape == 'MESH' and rb.use_deform) and (primitive or rb.mesh_source != 'BASE') and (
                 modified or getattr(o.data, "shape_keys", None)):
             warnings["collision geometry sampled only at the start frame"].append(o.name)
@@ -188,20 +220,18 @@ def validate(sc, bodies, constraints, warnings, targets):
 
     if errors:
         raise ValueError("Cannot bake: " + summary(errors))
-    return dynamic, valid, recorded, observed, rescaled, parented
+    return dynamic, valid, recorded, observed, rescaled, parented, plain and not parented
 
 
-def joint_settings(c):
-    if c.type in {'FIXED', 'POINT'}:
-        return ""
-    if c.type == 'MOTOR':
-        return "".join(f" {int(getattr(c, 'use_motor_' + axis))} "
-                       f"{getattr(c, 'motor_' + axis + '_target_velocity')!r} "
-                       f"{getattr(c, 'motor_' + axis + '_max_impulse')!r}" for axis in ('lin', 'ang'))
+def joint_values(c):
+    force = c.breaking_threshold * 240 if c.use_breaking else float("inf")
+    motors = [(getattr(c, 'use_motor_' + axis), getattr(c, 'motor_' + axis + '_target_velocity'),
+               getattr(c, 'motor_' + axis + '_max_impulse')) if c.type == 'MOTOR' else (0, 0, 0)
+              for axis in ('lin', 'ang')]
     fields = []
     for axis in ('lin_x', 'lin_y', 'lin_z', 'ang_x', 'ang_y', 'ang_z'):
         lo, hi = 0, -1  # Blender's free-axis sentinel
-        if getattr(c, 'use_limit_' + axis):
+        if c.type not in {'FIXED', 'POINT', 'MOTOR'} and getattr(c, 'use_limit_' + axis):
             lo = getattr(c, 'limit_' + axis + '_lower')
             hi = getattr(c, 'limit_' + axis + '_upper')
             # Bullet hinge and generic angles measure frame A relative to B.
@@ -214,8 +244,8 @@ def joint_settings(c):
             d = getattr(c, 'spring_damping_' + spring)
             if c.spring_type == 'SPRING1':
                 d = min(d, 1.0)
-        fields.extend((lo, hi, k, d))
-    return " " + fmt(fields)
+        fields.append((lo, hi, k, d))
+    return force, c.enabled, c.disable_collisions, *fields, *zip(*motors)
 
 
 # Blender's Deform source stops at the first constructive modifier. Evaluate
@@ -247,7 +277,9 @@ def before_modifier(o, index, sample, copies):
 
 def half_extents(evaluated):
     bounds = evaluated.bound_box
-    return tuple((hi - lo) / 2 for lo, hi in zip(bounds[0], bounds[6]))
+    x, y, z = bounds[0]
+    a, b, c = bounds[6]
+    return (a-x)/2, (b-y)/2, (c-z)/2
 
 
 def round_scale(shape, half, scale):
@@ -266,34 +298,29 @@ def round_scale(shape, half, scale):
     return result
 
 
-def geometry(o, shape, xf, graph, name, body_type=None):
-    evaluated = o.evaluated_get(graph)
+def geometry(o, shape, xf, evaluated, name, bounds, body_type=None):
     if shape == 'COMPOUND':
         xf[7:] = [1, 1, 1]
-        return shape, ''
+        return shape, {}
     me = o.data if shape in {'MESH', 'CONVEX_HULL'} and o.rigid_body.mesh_source == 'BASE' else evaluated.data
     if not me:
         raise ValueError(f"{name}: no collision mesh")
     if shape in {'BOX', 'SPHERE', 'CAPSULE', 'CYLINDER'}:
-        if shape == 'BOX' and not me.vertices and o.rigid_body.type == 'PASSIVE':
-            return 'EMPTY', ''
-        # Blender stores the minimum and maximum at opposite corners.
-        x, y, z = half_extents(evaluated)
-        if shape == 'BOX':
-            x, y, z = (v * abs(s) for v, s in zip((x, y, z), xf[7:]))
-            xf[7:] = [1, 1, 1]
-            if (x, y, z).count(0) == 1:
-                half = np.array((x, y, z))
-                corners = np.zeros((4, 3))
-                corners[:, half > 0] = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
-                return 'CONVEX_HULL', '4 ' + fmt((corners * half).ravel())
-            if min(x, y, z) <= 0:
-                raise ValueError(f"{name}: box needs thickness")
-            return shape, fmt((x, y, z))
-        xf[7:] = round_scale(shape, (x, y, z), xf[7:])
-        if shape == 'SPHERE':
-            return shape, fmt((max(x, y, z),))
-        return shape, fmt((max(x, y), z))
+        # Share evaluated primitive geometry only among plain mesh instances.
+        # Modified objects can include other components in their bounds.
+        key = None
+        if evaluated.type == 'MESH' and not evaluated.modifiers:
+            # Only empty boxes distinguish passive from active bodies.
+            passive_empty = shape == 'BOX' and not me.vertices and o.rigid_body.type == 'PASSIVE'
+            key = (me, shape, *xf[7:], passive_empty)
+            cached = bounds.get(key)
+            if cached is not None:
+                xf[7:] = cached[0]
+                return cached[1]
+        result = primitive(o, shape, xf, evaluated, name, me)
+        if key is not None:
+            bounds[key] = xf[7:], result
+        return result
     if shape == 'CONVEX_HULL' and not me.vertices:
         raise ValueError(f"{name}: convex hull has no vertices")
     co = np.empty(len(me.vertices) * 3, np.float32)
@@ -310,28 +337,46 @@ def geometry(o, shape, xf, graph, name, body_type=None):
         vertices = co.reshape(-1, 3)
         # GImpact gives equal weight to each indexed vertex, including
         # disconnected vertices that triangle soup alone cannot represent.
-        prefix = ""
+        params = dict(data=vertices[indices].ravel())
         if (body_type or o.rigid_body.type) == 'ACTIVE':
-            prefix = "moments " + fmt(np.mean(np.square(vertices, dtype=np.float64), axis=0)) + " "
-        return shape, prefix + fmt(vertices[indices].ravel())
-    return shape, f"{len(me.vertices)} " + fmt(co)
+            params["mean_square"] = tuple(np.mean(np.square(vertices, dtype=np.float64), axis=0))
+        return shape, params
+    return shape, dict(data=co)
+
+
+def primitive(o, shape, xf, evaluated, name, me):
+    if shape == 'BOX' and not me.vertices and o.rigid_body.type == 'PASSIVE':
+        return 'EMPTY', {}
+    # Blender stores the minimum and maximum at opposite corners.
+    x, y, z = half_extents(evaluated)
+    if shape == 'BOX':
+        x, y, z = x*abs(xf[7]), y*abs(xf[8]), z*abs(xf[9])
+        xf[7:] = [1, 1, 1]
+        if (x, y, z).count(0) == 1:
+            half = np.array((x, y, z))
+            corners = np.zeros((4, 3))
+            corners[:, half > 0] = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+            return 'CONVEX_HULL', dict(data=(corners * half).ravel())
+        if min(x, y, z) <= 0:
+            raise ValueError(f"{name}: box needs thickness")
+        return shape, dict(data=(x, y, z))
+    xf[7:] = round_scale(shape, (x, y, z), xf[7:])
+    if shape == 'SPHERE':
+        return shape, dict(data=(max(x, y, z),))
+    return shape, dict(data=(max(x, y), z))
 
 
 def environment(scene):
     w = scene.rigidbody_world
     gravity = scene.gravity * (w.effector_weights.gravity * w.effector_weights.all) if scene.use_gravity else (0, 0, 0)
-    return fmt(gravity), w.time_scale
+    return tuple(gravity), w.time_scale
 
 
 def material(rb):
-    if not isfinite(rb.friction) or rb.friction < 0:
+    friction = rb.friction
+    if not isfinite(friction) or friction < 0:
         raise ValueError(f"{rb.id_data.name}: friction must be finite and nonnegative")
-    return fmt((rb.mass, rb.friction, rb.restitution, rb.linear_damping, rb.angular_damping))
-
-
-def joint_values(c):
-    return (f"{int(c.enabled)} {int(c.disable_collisions)} {int(c.use_breaking)} {c.breaking_threshold!r}",
-            joint_settings(c))
+    return rb.mass, friction, rb.restitution, rb.linear_damping, rb.angular_damping
 
 
 class Samples:
@@ -373,28 +418,16 @@ class Track(Samples):
         return mat_rows(matrix)[:7] + [1, 1, 1] + [mode]
 
 
-def write_track(out, prefix, track, modes, ancestor=None):
-    out.write(prefix)
-    # Either transform can end a run of identical relative poses.
-    starts = track.starts if ancestor is None else merge(track.starts, ancestor.starts)
-    i = 0
-    for end in chain(starts, (len(track),)):
-        if i == end:
-            continue
-        matrix, mode = track.sample(i)
-        if ancestor is None:
-            row = mat_rows(matrix)[:7] + [1, 1, 1]
-        else:
-            loc, rot, _ = ancestor[i].decompose()
-            frame = rot.to_matrix().to_4x4()
-            frame.translation = loc
-            row = mat_rows(frame.inverted() @ matrix)[:7] + [1, 1, 1]
-        text = " " + fmt(row) + (f" {mode}" if modes else "")
-        while i < end:
-            chunk = min(end - i, 1024)
-            out.write(text * chunk)
-            i += chunk
-    out.write("\n")
+def pose_sample(track, i, ancestor):
+    matrix, mode = track.sample(i)
+    pose = mat_rows(matrix)
+    relative = (0, 0, 0, 0, 0, 0, 1)
+    if ancestor is not None:
+        loc, rot, _ = ancestor[i].decompose()
+        frame = rot.to_matrix().to_4x4()
+        frame.translation = loc
+        relative = mat_rows(frame.inverted() @ matrix)
+    return pose[:3], pose[3:7], (1, 1, 1), mode, relative[:3], relative[3:7], (1, 1, 1)
 
 
 def varies(obj, targets):
@@ -536,7 +569,7 @@ def nearest_ancestors(nodes, eligible):
 
 
 def emitters(ids, active, bonds):
-    result = set()
+    result = {ids[obj] for obj in active if "physika_impact" in obj}
     for joint in bonds:
         c = joint.rigid_body_constraint
         if c.object1 in active or c.object2 in active:
@@ -555,16 +588,19 @@ def world_members(collection):
         for prop, weights in (("lock_location", (1, 2, 4)), ("lock_rotation", (8, 16, 32))):
             objects.foreach_get(prop, axes)
             masks |= axes.reshape(count, 3) @ np.asarray(weights, dtype=np.uint8)
-    members, locks = [], {}
-    slots = 0
+    members, locks, compound = [], {}, set()
+    roots = []
     for o, mask in zip(objects, masks):
-        slots += root_slot(o)
+        if root_slot(o):
+            roots.append(o)
+        else:
+            compound.add(o)
         if o.rigid_body:
             members.append(o)
             if mask:
                 locks[o] = mask
     members.sort(key=lambda o: o.name)
-    return members, locks, slots
+    return members, locks, roots, compound
 
 
 def at_rest(scene, first, targets, members, constraints):
@@ -579,16 +615,16 @@ def at_rest(scene, first, targets, members, constraints):
     handlers = bpy.app.handlers
     if handlers.depsgraph_update_pre or any(fn is not scene_updated for fn in handlers.depsgraph_update_post):
         return False
+    for o in constraints:
+        if (o.parent or o.constraints or any(m.show_viewport for m in o.modifiers) or
+                (o.rigid_body and o.rigid_body.collision_shape == 'MESH' and o.rigid_body.use_deform)):
+            return False
     missing = set(members)
     missing.update(constraints)
     for o in scene.objects:
         if o.field or o.particle_systems:
             return False
-        if o in missing:
-            if (o.parent or o.constraints or o.modifiers or
-                    (o.rigid_body and o.rigid_body.collision_shape == 'MESH' and o.rigid_body.use_deform)):
-                return False
-            missing.remove(o)
+        missing.discard(o)
     # World-only objects must be linked into a temporary scene.
     return not missing
 
@@ -597,9 +633,10 @@ def export(sc, path, warn, rows=()):
     host_fields, children_by_parent = defaultdict(dict), defaultdict(list)
     w = sc.rigidbody_world
     if not w or not w.collection:
-        lower(sc, {}, rows, set())
+        validate_targets(sc, {}, rows, set())
         raise ValueError("Add a rigid body world with active bodies first")
-    members, locks, slots = world_members(w.collection)
+    members, locks, roots, compound = world_members(w.collection)
+    slots = len(roots)
     constraints = sorted((o for o in w.constraints.all_objects if o.rigid_body_constraint),
                          key=lambda o: o.name) if w.constraints else []
     targets = transform_animation()
@@ -607,23 +644,23 @@ def export(sc, path, warn, rows=()):
     warnings = defaultdict(list)
     children, bodies = {}, []
     for o in members:
-        if root_slot(o):
+        if o not in compound:
             bodies.append(o)
         else:
             children.setdefault(o.parent, []).append(o)
             if o.animation_data or o.constraints:
                 warnings["compound children fixed relative to parent at start"].append(o.name)
     ids = {o: i for i, o in enumerate(bodies)}
-    candidates, constraints, recorded, observed, rescaled, parented = validate(sc, ids, constraints, warnings, targets)
+    candidates, constraints, recorded, observed, rescaled, parented, plain = validate(
+        sc, ids, constraints, warnings, targets)
     # Reject impossible targets before reserving memory or evaluating geometry.
     # In a fully sampled scene a Fixed bond can switch on later in the range.
     bonds = set()
-    effects = []
     if rows:
         possible = {o for o in constraints if o.rigid_body_constraint.type == 'FIXED' and
                     (full or (o.rigid_body_constraint.enabled and o.rigid_body_constraint.use_breaking))}
         active = {o for o in candidates if full or not o.rigid_body.kinematic}
-        effects = lower(sc, ids, rows, emitters(ids, active, possible))
+        validate_targets(sc, ids, rows, emitters(ids, active, possible))
     f0, f1 = w.point_cache.frame_start, w.point_cache.frame_end
     count = f1 - f0 + 1
     # Even passive bodies feed the simulation. A parent that receives
@@ -648,26 +685,28 @@ def export(sc, path, warn, rows=()):
     parent_samples = {o: Samples(count) for o in anchors}
     view_layer = bpy.context.view_layer.name
     copies = []
-    field_rows = tempfile.TemporaryFile("w+", encoding="utf8", newline="\n")
+    writer = Writer(sc, roots, bodies, constraints, rows, f0, f1)
+    if sc.unit_settings.scale_length != 1:
+        warn("Rigid simulation treats one Blender unit as one metre")
     isolated = None
     proxies = {}
     actions = []
     modifier_paths = defaultdict(set)
     sample = None
     try:
-        if at_rest(sc, f0, targets, members, constraints):
+        if plain and not children and at_rest(sc, f0, targets, bodies, constraints):
             graph = bpy.context.evaluated_depsgraph_get()
         else:
             sample = sampling_scene(sc, view_layer, actions, modifier_paths)
             sample.frame_set(f0)
             graph = sample.view_layers[view_layer].depsgraph
-        for o in chain(bodies, constraints):
+        for o in constraints:
             if not o.evaluated_get(graph).is_evaluated:
                 raise ValueError(f"{o.name}: missing from the active view layer's dependency graph")
-        sources = {o: deform_source(o, sample, graph, copies) for o in members}
+        sources = {o: deform_source(o, sample, graph, copies) for o in members} if sample else {}
         deform = {o: (sources[o] if o.rigid_body.mesh_source == 'DEFORM' else
                       deform_source(o, sample, graph, copies, update=True)) for o in bodies
-                  if o.rigid_body.collision_shape == 'MESH' and o.rigid_body.use_deform}
+                  if o.rigid_body.collision_shape == 'MESH' and o.rigid_body.use_deform} if sample else {}
         # Object actions copy with the prefix, but a Scene-owned curve
         # writes only to the evaluated original. Follow that value without
         # duplicating its action or evaluating it on the live scene.
@@ -712,8 +751,8 @@ def export(sc, path, warn, rows=()):
                 driver.id_data.update_tag(refresh={'OBJECT', 'DATA'})
             graph.update()
 
-        from .fields import effectors, field_sample, particles
-        field_sources = list(effectors(sc, sample, copies, full))
+        from .fields import EMPTY_FIELD, effectors, field_sample, particles
+        field_sources = list(effectors(sc, sample, copies, full)) if sample else []
         if copies:
             sample.frame_set(f0)
             if mirrors:
@@ -721,9 +760,8 @@ def export(sc, path, warn, rows=()):
         gravity, speed = environment(graph.scene_eval)
         initial = graph.scene_eval.rigidbody_world
         stepping = initial.substeps_per_frame, initial.solver_iterations
-        lines = ["physika 1", f"world {gravity} {sc.render.fps / sc.render.fps_base!r} {stepping[0]} "
-                 f"{stepping[1]} {speed!r} {f0} {f1} {int(w.use_split_impulse)}"]
-        changes = []
+        writer.world(f0, gravity, speed, stepping)
+        joint_changes = []
         previous = {}
         collapsing_boxes = set()
         scales = {o: o.evaluated_get(graph).matrix_world.to_scale() for o in rescaled}
@@ -731,7 +769,7 @@ def export(sc, path, warn, rows=()):
         moving_parents = {o: rows for o, rows in parent_samples.items() if full or varies(o, targets)}
         all_fields = list(enumerate(field_sources))
         fields = [(i, source) for i, source in all_fields
-                  if full or varying_field(source, graph, targets)]
+                  if full or varying_field(source, graph, targets) or (f0 < 0 and source[0].field.noise > 0)]
         sampled = set(moving_tracks).union(moving_parents, scales, deform)
         sampling = f1 > f0 and (full or sampled or fields)
         # Static fields first apply at the first destination frame. In mixed
@@ -761,25 +799,22 @@ def export(sc, path, warn, rows=()):
                 weights = graph.scene_eval.rigidbody_world.effector_weights
                 destination = max(f, f0 + 1)
                 for index, source in frame_fields:
-                    value = field_sample(graph, source, ids, weights, host_fields, (destination, index), states)
+                    value = field_sample(graph, source, writer, weights, host_fields, (destination, index), states)
                     key = ('field', index)
-                    if previous.get(key, "- NONE") != value:
-                        print("field", destination, index, value, file=field_rows)
+                    if previous.get(key, EMPTY_FIELD) != value:
+                        writer.sample(destination, "field", index, *value)
                         previous[key] = value
             if full:
                 current = graph.scene_eval.rigidbody_world
                 values = current.substeps_per_frame, current.solver_iterations
-                if values != stepping:
-                    changes.append(f"stepping {f} {values[0]} {values[1]}")
-                    stepping = values
                 g, scale = environment(graph.scene_eval)
-                if (g, scale) != (gravity, speed):
-                    changes.append(f"environment {f} {g} {scale!r}")
-                    gravity, speed = g, scale
+                if (g, scale, values) != (gravity, speed, stepping):
+                    writer.world(f, g, scale, values)
+                    gravity, speed, stepping = g, scale, values
                 for o in bodies:
                     value = material(o.evaluated_get(graph).rigid_body)
                     if f != f0 and previous[o] != value:
-                        changes.append(f"material {f} {ids[o]} {value}")
+                        writer.sample(f, "material", writer.piece(o), *value)
                     previous[o] = value
                 for i, o in enumerate(constraints):
                     c = o.evaluated_get(graph).rigid_body_constraint
@@ -787,7 +822,7 @@ def export(sc, path, warn, rows=()):
                         bonds.add(o)
                     value = joint_values(c)
                     if f != f0 and previous[i] != value:
-                        changes.append(f"joint_sample {f} {i} {value[0]}{value[1]}")
+                        joint_changes.append((f, o, value))
                     previous[i] = value
             for node, matrices in (parent_samples if f == f0 else moving_parents).items():
                 matrices.add(f - f0, proxies.get(node, node).evaluated_get(graph).matrix_world)
@@ -811,7 +846,8 @@ def export(sc, path, warn, rows=()):
                 mesh.vertices.foreach_get("co", current)
                 if not np.array_equal(coords, current):
                     triangles = (current.reshape(-1, 3) * sign)[indices]
-                    print("deform", f, ids[o], fmt(triangles.ravel()), file=field_rows)
+                    key = writer.shape("MESH", dict(data=triangles.ravel()))
+                    writer.sample(f, "deform", writer.piece(o), np.frombuffer(bytes.fromhex(key), "<u4"))
                     previous['mesh', o] = indices, current, sign
             for o, start in scales.items():
                 if f == f0:
@@ -838,7 +874,7 @@ def export(sc, path, warn, rows=()):
                     size = [abs(x / (y or 1)) for x, y in zip(current, start)]
                 elif ('half', o) in previous:
                     size = round_scale(shape, previous['half', o], current)
-                print("resize", f, ids[o], fmt(size), file=field_rows)
+                writer.sample(f, "resize", writer.piece(o), size)
                 previous['scale', o] = current
             for o, track in (tracks if f == f0 else moving_tracks).items():
                 evaluated = proxies.get(o, o).evaluated_get(graph)
@@ -878,12 +914,20 @@ def export(sc, path, warn, rows=()):
                 raise ValueError(f"{o.name}: active body shared with another scene")
         active = set(dynamic)
         if rows and full:
-            effects = lower(sc, ids, rows, emitters(ids, active, bonds))
+            validate_targets(sc, ids, rows, emitters(ids, active, bonds))
         nearest = nearest_ancestors(children_by_parent, active)
         parents = {parent: (group, parent_samples[parent], nearest[parent], parent_samples.get(nearest[parent]))
                    for parent, group in children_by_parent.items()}
+
+        @cache
+        def collision_mask(collections):
+            return sum(1 << i for i, enabled in enumerate(collections) if enabled)
+
+        bounds = {}
         for o in bodies:
             evaluated = o.evaluated_get(graph)
+            if not evaluated.is_evaluated:
+                raise ValueError(f"{o.name}: missing from the active view layer's dependency graph")
             rb = evaluated.rigid_body
             shape = rb.collision_shape
             if shape == 'CONE':
@@ -902,17 +946,14 @@ def export(sc, path, warn, rows=()):
                 half = [h * (abs(s) or 1) for h, s in zip(half_extents(evaluated), xf[7:])]
                 xf[7:] = [1 if s else 0 for s in xf[7:]]
                 corners = product(*[(-h, h) for h in half])
-                shape, data = 'CONVEX_HULL', '8 ' + fmt(v for corner in corners for v in corner)
+                shape, data = 'CONVEX_HULL', dict(data=tuple(v for corner in corners for v in corner))
             else:
-                shape, data = geometry(sources[o], shape, xf, graph, o.name)
-            mask = sum(1 << i for i, enabled in enumerate(rb.collision_collections) if enabled)
+                source = sources.get(o, o)
+                mesh_object = source.evaluated_get(graph) if source != o else evaluated
+                shape, data = geometry(source, shape, xf, mesh_object, o.name, bounds)
+            mask = collision_mask(rb.collision_collections[:])
             mode = 2 if o in switching else int(o in tracks)
-            lines.append(f"body {ids[o]} {rb.type} {mode} 1 {shape} "
-                         f"{material(rb)} {int(rb.use_deactivation)} {int(rb.use_start_deactivated)} "
-                         f"{int(rb.use_margin)} {rb.collision_margin!r} {mask} "
-                         f"{rb.deactivate_linear_velocity!r} {rb.deactivate_angular_velocity!r} {fmt(xf)} {data}")
-            if o in locks and o in active:
-                lines.append(f"locks {ids[o]} {locks[o]}")
+            leaves = []
             if shape == 'COMPOUND':
                 # Bake inherited scale into leaves. Offsets are measured from
                 # the parent's rigid frame, not its scaled object matrix.
@@ -931,52 +972,40 @@ def export(sc, path, warn, rows=()):
                     if kind == 'CONE':
                         kind = 'CONVEX_HULL'
                     local = mat_rows(inverse @ leaf.evaluated_get(graph).matrix_world)
-                    kind, payload = geometry(sources[leaf], kind, local, graph, leaf.name, rb.type)
+                    source = sources.get(leaf, leaf)
+                    kind, payload = geometry(source, kind, local, source.evaluated_get(graph),
+                                             leaf.name, bounds, rb.type)
                     margin = cr.collision_margin if cr.use_margin else 0
-                    lines.append(f"child {ids[o]} {kind} {margin!r} {fmt(local)} {payload}")
+                    leaves.append(dict(shape=writer.shape(kind, payload), P=local[:3],
+                                       orient=local[3:7], scale=local[7:], margin=margin))
+            ancestor = nearest.get(o.parent) if o in tracks else None
+            dynamic_sample = o in active and (not mode or any(m == 0 for _, m in tracks[o].values))
+            writer.body(o, ids[o], rb, mode, dynamic_sample, xf, writer.shape(shape, data, leaves),
+                        mask, locks.get(o, 0) if o in active else 0, material(rb), ancestor)
             if o in tracks:
-                lines.append((o, None))
-        for o in tracks:
-            ancestor = nearest.get(o.parent)
-            if ancestor:
-                lines.append((o, ancestor))
+                writer.poses[writer.piece(o)] = (tracks[o], parent_samples.get(ancestor))
         skipped = set()
         for i, e in enumerate(constraints):
             c = e.evaluated_get(graph).rigid_body_constraint
             a, b = e.rigid_body_constraint.object1, e.rigid_body_constraint.object2
             if a not in active and b not in active:
                 warnings["constraints without a dynamic endpoint ignored"].append(e.name)
-                skipped.add(str(i))
+                skipped.add(e)
                 continue
-            flags, params = joint_values(c)
             # A joint specifies a rigid frame. The empty's display scale,
             # including reflection, is not a collision shape dimension.
             anchor = mat_rows(e.evaluated_get(graph).matrix_world)
             anchor[7:] = [1, 1, 1]
-            lines.append(f"constraint {i} {c.type} {ids[a]} {ids[b]} {flags} "
-                         f"{fmt(anchor)}{params}")
-        lines.extend(line for line in changes if not (
-            line.startswith("joint_sample ") and line.split(maxsplit=3)[2] in skipped))
+            writer.joint(e, i - len(skipped), c.type, a, b, anchor, joint_values(c))
+        for frame, obj, settings in joint_changes:
+            if obj not in skipped:
+                writer.sample(frame, "joint", writer.link(obj), *settings)
         for issue, names in warnings.items():
             warn(f"{len(names)} {issue}: {', '.join(names[:8])}")
-        lines.extend(effects)
-        with path.open("w", encoding="utf-8", newline="\n") as out:
-            for line in lines:
-                if isinstance(line, str):
-                    print(line, file=out)
-                    continue
-                o, ancestor = line
-                if ancestor:
-                    write_track(out, f"follow {ids[o]} {ids[ancestor]}", tracks[o],
-                                o not in synced, parent_samples[ancestor])
-                else:
-                    write_track(out, f"track {ids[o]} {count}", tracks[o], o in switching)
-            field_rows.seek(0)
-            shutil.copyfileobj(field_rows, out)
+        writer.write(path, pose_sample)
     finally:
         if isolated:
             bpy.data.scenes.remove(isolated)
-        field_rows.close()
         for duplicate in copies:
             bpy.data.objects.remove(duplicate, do_unlink=True)
         if sample is not None:

@@ -59,6 +59,24 @@ def restore_parents(scene):
     del scene[PARENTS]
 
 
+def key_transforms(helper, first, samples, offsets):
+    # Bulk fill the action so long bakes don't recalculate handles per key.
+    for path in offsets:
+        helper.keyframe_insert(path, frame=first)
+    ad = helper.animation_data
+    bag = action_get_channelbag_for_slot(ad.action, ad.action_slot)
+    frames = np.arange(first, first + len(samples), dtype=np.float32)
+    for curve in bag.fcurves:
+        if curve.data_path not in offsets:
+            continue
+        values = samples[:, offsets[curve.data_path] + curve.array_index]
+        curve.keyframe_points.add(len(samples) - 1)
+        curve.keyframe_points.foreach_set("co", np.column_stack((frames, values)).ravel())
+        for key in curve.keyframe_points:
+            key.interpolation = 'LINEAR'
+        curve.update()
+
+
 def playback_parents(scene, parents, objects, poses, first):
     # Feed the pre-simulation transform from native animation, independent
     # of post-simulation rigid-body sync. Share one Empty per parent.
@@ -86,31 +104,24 @@ def playback_parents(scene, parents, objects, poses, first):
                 rot.negate()
             previous = rot
             samples[i] = (*loc, *rot, *scale)
-        # Bulk fill the action so long bakes don't recalculate handles per key.
-        offsets = {"location": 0, "rotation_quaternion": 3, "scale": 7}
-        for path in offsets:
-            helper.keyframe_insert(path, frame=first)
-        ad = helper.animation_data
-        bag = action_get_channelbag_for_slot(ad.action, ad.action_slot)
-        frames = np.arange(first, first + len(poses), dtype=np.float32)
-        for curve in bag.fcurves:
-            values = samples[:, offsets[curve.data_path] + curve.array_index]
-            curve.keyframe_points.add(len(poses) - 1)
-            curve.keyframe_points.foreach_set("co", np.column_stack((frames, values)).ravel())
-            for key in curve.keyframe_points:
-                key.interpolation = 'LINEAR'
-            curve.update()
+        key_transforms(helper, first, samples, {"location": 0, "rotation_quaternion": 3, "scale": 7})
         for child in children:
             reparent(child, helper)
     bpy.context.view_layer.update()
 
 
+def roots(scene):
+    # Recursive collection order includes passive slots and excludes children
+    # of compounds. The same order must drive validation and cache installation.
+    return [o for o in scene.rigidbody_world.collection.all_objects if root_slot(o)]
+
+
 @contextmanager
-def install(scene, objects, poses, animated, first, parents=None):
+def install(scene, objects, poses, animated, first, parents=None, ordered=None):
     try:
         if parents:
             playback_parents(scene, parents, objects, poses, first)
-        install_frames(scene, objects, poses, animated, first)
+        install_frames(scene, objects, poses, animated, first, roots(scene) if parents or ordered is None else ordered)
         yield
     except BaseException:
         point = scene.rigidbody_world.point_cache
@@ -130,17 +141,14 @@ def frame_count(point):
     return int(match[0].replace(",", "")) if match else None
 
 
-def install_frames(scene, objects, poses, animated, first):
+def install_frames(scene, objects, poses, animated, first, ordered):
     world = scene.rigidbody_world
     point = world.point_cache
     last = first + len(poses) - 1
     if (point.is_baked or point.is_baking or point.use_disk_cache or point.use_external
             or (point.frame_start, point.frame_end, point.frame_step) != (first, last, 1)):
         raise RuntimeError("Unexpected rigid body cache settings")
-    # Recursive collection order includes passive slots.
-    # Blender excludes direct compound children from its rigid-body array.
-    roots = filter(root_slot, world.collection.all_objects)
-    slots = {obj: i for i, obj in enumerate(roots)}
+    slots = {obj: i for i, obj in enumerate(ordered)}
     indices = np.array([slots[obj] for obj in objects], dtype=np.intp)
     tracks = [(slots[obj], track) for obj, track in animated.items()]
     if not bpy.data.filepath:

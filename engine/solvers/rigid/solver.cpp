@@ -52,7 +52,7 @@ struct Runtime {
   }
 };
 
-Solver::Solver(Scene scene, int threads) {
+Solver::Solver(RigidSetup scene, int threads) {
   static Runtime runtime;
   state = std::make_unique<State>(std::move(scene), threads);
 }
@@ -65,35 +65,6 @@ static Pose pose(size_t i, Vec3 p, Quat q) {
   return {i, {p.GetX(), p.GetY(), p.GetZ(), q.GetX(), q.GetY(), q.GetZ(), q.GetW()}};
 }
 
-void Solver::State::append_animated(Frame &poses) const {
-  for (size_t i : kin) {
-    if (bodies[i].recorded()) continue;
-    auto &body = *sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i]);
-    poses.push_back(pose(i, body.GetPosition(), body.GetRotation()));
-  }
-}
-
-Frame Solver::animated() const {
-  Frame poses;
-  state->append_animated(poses);
-  return poses;
-}
-
-Frame Solver::State::particle_frame() const {
-  Frame poses;
-  poses.reserve(recorded.size() + kin.size());
-  auto &locks = sys.GetBodyLockInterfaceNoLock();
-  for (size_t i : recorded) {
-    auto &body = *locks.TryGetBody(ids[i]);
-    auto p = body.GetPosition();
-    auto q = body.GetRotation();
-    glue->pose(i, body, p, q);
-    poses.push_back(pose(i, p, q));
-  }
-  append_animated(poses);
-  return poses;
-}
-
 Frame Solver::State::panel_frame() const {
   Frame poses;
   for (size_t i : panel_ids) {
@@ -103,9 +74,57 @@ Frame Solver::State::panel_frame() const {
   return poses;
 }
 
+std::vector<dust::Event> Solver::reports() { return std::move(state->glue->reports); }
+void Solver::sample_pose(size_t i, Xform xf, Xform offset, int mode) {
+  auto &b = state->bodies.at(i);
+  if (!b.accepts_mode(mode))
+    throw std::runtime_error("invalid Animated flag");
+  b.samples->track = {b.samples->track[1],xf};
+  b.samples->relative = {b.samples->relative[1],offset};
+  b.samples->animated = {b.samples->animated[1],mode};
+}
+void Solver::sample_inputs(int tick, Changes change) {
+  state->changes.erase(tick-1);
+  if (!tick) {
+    for (auto &[index,f]:change.fields)
+      state->fields.emplace(index,ActiveField(std::move(f)));
+    return;
+  }
+  if (change.meshes.empty() && change.fields.empty()) return;
+  auto &next = state->changes[tick];
+  next.meshes = std::move(change.meshes);
+  next.fields = std::move(change.fields);
+}
+Solver::Motion Solver::motion(size_t i, int tick) {
+  auto &b = state->bodies[i];
+  auto &body = *state->sys.GetBodyLockInterfaceNoLock().TryGetBody(state->ids[i]);
+  auto p = body.GetPosition();
+  auto q = body.GetRotation();
+  state->glue->pose(i, body, p, q);
+  auto v = body.GetPointVelocity(p);
+  auto w = body.GetAngularVelocity();
+  auto transform = pose(i,p,q).transform;
+  if (tick >= 0 && b.recorded()) {
+    if (!q.IsNormalized(1e-4f) || !std::all_of(transform.begin(),transform.end(),[](float x){return std::isfinite(x);}))
+      throw std::runtime_error(std::to_string(b.id) + ": invalid motion at tick " + std::to_string(tick));
+    if (body.IsDynamic()) {
+      if (!state->bounds.Contains(Vec3(p))) state->stats.outside.add(i);
+      if (tick == state->settings.f1 && (v.LengthSq() > Square(double(b.linear_sleep)) ||
+                                         w.LengthSq() > Square(double(b.angular_sleep))))
+        state->stats.moving.add(i);
+      auto *motion = body.GetMotionProperties();
+      if (motion->GetLinearVelocity().LengthSq() >= Square(0.999f * motion->GetMaxLinearVelocity()) ||
+          w.LengthSq() >= Square(0.999f * motion->GetMaxAngularVelocity()))
+        state->stats.capped_velocity.add(i);
+    }
+  }
+  return {transform, {v.GetX(),v.GetY(),v.GetZ()}, {w.GetX(),w.GetY(),w.GetZ()},
+          {b.xf.s[0],b.xf.s[1],b.xf.s[2]}, b.mass, body.IsDynamic() && !body.IsActive(), body.IsKinematic(), state->roots.empty() || body.IsInBroadPhase()};
+}
+
 const Stats &Solver::stats() const { return state->stats; }
 
-Solver::State::State(Scene scene, int threads)
+Solver::State::State(RigidSetup scene, int threads)
     : settings(scene.settings), bodies(std::move(scene.bodies)), ids(bodies.size()) {
   // Finish constructing the pool before starting workers so a failed thread
   // allocation can unwind and join workers already started.
@@ -117,7 +136,7 @@ Solver::State::State(Scene scene, int threads)
     throw std::runtime_error("Insufficient resources to start " + std::to_string(threads - 1) +
                              " solver workers. Use fewer engine threads or raise memory and process limits.");
   }
-  sample_host = std::move(scene.sample_host);
+
   changes = std::move(scene.changes);
   for (auto &[frame, change] : changes)
     for (auto &[i, scale] : change.sizes) bodies[i].sampled = true;
@@ -126,7 +145,8 @@ Solver::State::State(Scene scene, int threads)
   // 32 pairs/contacts per body, within Jolt's hard limits (100k bodies would overflow them)
   const uint pairs = std::min<uint>(std::max<uint>(65536, n * 32), PhysicsSystem::cMaxBodyPairsLimit);
   const uint contacts = std::min<uint>(std::max<uint>(65536, n * 32), PhysicsSystem::cMaxContactConstraintsLimit);
-  sys.Init(n, 0, pairs, contacts, bpl, ovb, olp);
+  bool impact = std::any_of(bodies.begin(), bodies.end(), [](const auto &b){ return bool(b.impact); });
+  sys.Init(impact ? std::min(n + 65536, PhysicsSystem::cMaxBodiesLimit) : n, 0, pairs, contacts, bpl, ovb, olp);
   sys.SetGravity(Vec3(gravity[0], gravity[1], gravity[2]));
   float thinnest = minimum_half_extent(bodies);
   const float slop = std::min(0.0001f, 0.02f * thinnest);
@@ -150,9 +170,7 @@ Solver::State::State(Scene scene, int threads)
 
   stats.slop = slop;
   stats.emitted_chips.resize(settings.chips.size());
-  std::unordered_map<std::string, size_t> by_name;
   for (uint i = 0; i < n; ++i) {
-    by_name.emplace(bodies[i].name, i);
     if (bodies[i].recorded()) recorded.push_back(i);
   }
   // Update switching ancestors before their descendants, regardless of names.
@@ -171,7 +189,8 @@ Solver::State::State(Scene scene, int threads)
     }
   }
   for (uint i = 0; i < n; ++i) {
-    add_body(i);
+    auto offset = 3 * scene.rows[i];
+    add_body(i, scene.v + offset, scene.w + offset);
     update_locks(i);
     const auto *body = sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i]);
     if (!settings.dust.empty()) solids.add(*body, bodies[i]);
@@ -184,57 +203,38 @@ Solver::State::State(Scene scene, int threads)
   glue = std::make_unique<fracture::Glue>(sys, ids, bodies, settings.step_seconds());
   // A glue cluster has a fixed step and owns its members' motion.
   // Keep endpoints with sampled properties independently addressable.
-  bool variable_step = false, has_fields = false;
+  bool variable_step = false;
   Settings current = settings;
   for (auto &[frame, change] : changes) {
     change.apply_world(current);
     if (current.step_seconds() != settings.step_seconds()) variable_step = true;
-    // Each body needs its own centre for spatially varying loads.
-    for (auto &[index, field] : change.fields)
-      if (field.type != "NONE") has_fields = true;
     for (auto &[i, material] : change.materials) bodies[i].sampled = true;
     for (auto &[i, joint] : change.joints) {
-      bodies[by_name.at(joint.a)].sampled = true;
-      bodies[by_name.at(joint.b)].sampled = true;
+      bodies[joint.a].sampled = true;
+      bodies[joint.b].sampled = true;
     }
   }
-  if (!has_fields) for (auto &[frame, change] : changes) change.fields.clear();
-  if (settings.needs_events()) glue->enable_dust(scene.joints, by_name);
-  size_t bonds = variable_step || has_fields ? 0 : glue->assemble(
-      scene.joints, by_name, [this](const Shape *shape, float mass) { return dynamic_mass(shape, mass, "fragment"); });
+  if (impact) {
+    for (size_t i = 0; i < n; ++i) roots.push_back(i);
+    glue->track_impacts();
+    for (auto &b : bodies) {
+      if (b.impact && (!b.recorded() || b.kinematic || b.locks || b.sampled || b.children))
+        throw std::runtime_error("impact requires an unconstrained dynamic solid");
+      if (b.parent >= 0 && bodies[b.parent].impact) throw std::runtime_error("impact body cannot drive a follower");
+    }
+    for (auto &c : scene.joints)
+      if (bodies[c.a].impact || bodies[c.b].impact)
+        throw std::runtime_error("remove joints from impact bodies");
+  }
+  if (settings.needs_events()) glue->enable_dust(scene.joints);
+  size_t bonds = variable_step || scene.has_fields ? 0 : glue->assemble(
+      scene.joints, [this](const Shape *shape, float mass) { return dynamic_mass(shape, mass, 0); });
   for (auto &c : scene.joints)
     if (c.enabled && c.nocoll)
-      filter->acquire(PairFilter::key(by_name.at(c.a), by_name.at(c.b)));
-  add_constraints(scene.joints, by_name);
+      filter->acquire(PairFilter::key(c.a, c.b));
+  add_constraints(scene.joints);
   stats.constraints += bonds;
   sys.OptimizeBroadPhase();
-}
-
-void Solver::capture(int f, Frame &frame) {
-  const auto &locks = state->sys.GetBodyLockInterfaceNoLock();
-  auto &capped_velocity = state->stats.capped_velocity;
-  frame.clear();
-  for (size_t i : state->recorded) {
-    auto &b = state->bodies[i];
-    const Body *body = locks.TryGetBody(state->ids[i]);
-    RVec3 p = body->GetPosition();
-    Quat q = body->GetRotation();
-    state->glue->pose(i, *body, p, q);
-    auto v = pose(i, p, q).transform;
-    if (!q.IsNormalized(1e-4f) || !std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); }))
-      throw std::runtime_error(b.name + ": invalid motion at frame " + std::to_string(f));
-    if (body->IsDynamic()) {
-      if (!state->bounds.Contains(Vec3(v[0], v[1], v[2]))) state->stats.outside.add(i);
-      if (f == state->settings.f1 && (body->GetPointVelocity(p).LengthSq() > Square(double(b.linear_sleep)) ||
-                                      body->GetAngularVelocity().LengthSq() > Square(double(b.angular_sleep))))
-        state->stats.moving.add(i);
-      auto *motion = body->GetMotionProperties();
-      if (motion->GetLinearVelocity().LengthSq() >= Square(0.999f * motion->GetMaxLinearVelocity()) ||
-          motion->GetAngularVelocity().LengthSq() >= Square(0.999f * motion->GetMaxAngularVelocity()))
-        capped_velocity.add(i);
-    }
-    frame.push_back({i, v});
-  }
 }
 
 static void check_interval(const Settings &settings, int sample) {
@@ -263,17 +263,20 @@ static void follow(const Body &parent, fracture::Glue &glue, int index, float dt
   }
 }
 
-void Solver::begin_frame(int a) {
-  check_interval(settings(), a);
-  const int b2 = a + 1;
-  state->apply_changes(settings().f0 + b2);
+void Solver::begin_frame(int sample) {
+  check_interval(settings(), sample);
+  state->collider_shapes.clear();
+  state->solids.begin_frame();
+  state->chip_solids.begin_frame();
+  state->apply_changes(sample + 1);
+  constexpr int a = 0, b2 = 1;
   auto &bi = state->sys.GetBodyInterfaceNoLock();
   for (size_t i : state->kin) {
     auto &b = state->bodies[i];
-    if (settings().time_scale == 0 && b.animated[b2] == 1) {
+    if (settings().time_scale == 0 && b.samples->animated[b2] == 1) {
       // Animation still advances during a physics pause. Synchronize without
       // turning the entire paused displacement into a release velocity.
-      auto &pose = b.parent < 0 ? b.track[b2] : b.relative[b2];
+      auto &pose = b.parent < 0 ? b.samples->track[b2] : b.samples->relative[b2];
       RVec3 p(pose.p[0], pose.p[1], pose.p[2]);
       Quat q = to_quat(pose);
       if (b.parent >= 0)
@@ -284,20 +287,33 @@ void Solver::begin_frame(int a) {
       bi.InvalidateContactCache(state->ids[i]);
       continue;
     }
-    if (b.animated[a] == b.animated[b2]) continue;
+    if (b.samples->animated[a] == b.samples->animated[b2]) continue;
     // MoveKinematic left the last substep's COM and angular velocities in
     // the body. SetMotionType preserves both on release. Recapture starts
     // at the simulated pose, not the unused animation on the preceding frame.
-    if (b.animated[b2] == 2) {
+    if (b.samples->animated[b2] == 2) {
       bi.SetLinearAndAngularVelocity(state->ids[i], Vec3::sZero(), Vec3::sZero());
-    } else if (b.animated[b2]) {
-      auto &start = b.track[a];
+    } else if (b.samples->animated[b2]) {
+      auto &start = b.samples->track[a];
       RVec3 pos = bi.GetPosition(state->ids[i]);
       Quat rot = bi.GetRotation(state->ids[i]);
       for (int d = 0; d < 3; ++d) start.p[d] = float(pos[d]);
       for (int d = 0; d < 4; ++d) start.q[d] = rot.GetXYZW()[d];
     }
-    bi.SetMotionType(state->ids[i], b.animated[b2] ? EMotionType::Kinematic : EMotionType::Dynamic, EActivation::Activate);
+    bi.SetMotionType(state->ids[i], b.samples->animated[b2] ? EMotionType::Kinematic : EMotionType::Dynamic, EActivation::Activate);
+    // The world-space lock frame depends on the simulated release pose.
+    if (!b.samples->animated[b2] && (b.locks & 7)) {
+      auto &body = *state->sys.GetBodyLockInterfaceNoLock().TryGetBody(state->ids[i]);
+      if (state->next_release == state->releases.size())
+        state->releases.push_back({body.GetCenterOfMassPosition(), body.GetRotation()});
+      else {
+        auto &a = state->releases[state->next_release];
+        // Avoid rounding the centre through an origin/offset round trip.
+        body.SetPositionAndRotationInternal(-(a.rotation * body.GetShape()->GetCenterOfMass()), a.rotation);
+        body.AddPositionStep(a.center);
+      }
+      ++state->next_release;
+    }
     state->update_locks(i);
     bi.InvalidateContactCache(state->ids[i]);
   }
@@ -355,8 +371,16 @@ bool Solver::State::near_static(Vec3 origin, Vec3 delta, float fraction) const {
   return false;
 }
 
-void Solver::step(int a, int k) {
-  check_interval(settings(), a);
+void Solver::State::resize_step(float u) {
+  for (auto &resize : resizing) {
+    Vec3 scale = (1 - u) * resize.start + u * resize.end;
+    for (int d = 0; d < 3; ++d) bodies[resize.index].xf.s[d] = scale[d];
+    reshape(resize.index);
+  }
+}
+
+void Solver::step(int sample, int k, const HostSampler &host) {
+  check_interval(settings(), sample);
   if (k < 0 || k >= settings().substeps) throw std::out_of_range("invalid substep");
   auto &sys = state->sys;
   auto &bi = sys.GetBodyInterfaceNoLock();
@@ -365,7 +389,8 @@ void Solver::step(int a, int k) {
   auto &surfaces = state->surfaces;
   auto &sweeps = state->sweeps;
   auto &filter = state->filter;
-  const int b2 = a + 1, steps = state->settings.substeps;
+  const int tick = sample + 1, steps = state->settings.substeps;
+  constexpr int a = 0, b2 = 1;
   const float dt = state->settings.step_seconds();
   if (dt == 0) return;
   state->glue->set_step(dt, k, steps);
@@ -376,27 +401,26 @@ void Solver::step(int a, int k) {
     }
   } allowed;
   float u = float(k + 1) / steps;
-  for (auto &resize : state->resizing) {
-    Vec3 scale = (1 - u) * resize.start + u * resize.end;
-    for (int d = 0; d < 3; ++d) bodies[resize.index].xf.s[d] = scale[d];
-    state->reshape(resize.index);
-  }
+  state->resize_step(u);
+  if (settings().debris > 0)
+    for (auto &resize : state->resizing)
+      state->collider_shapes.push_back(bi.GetShape(state->ids[resize.index]));
   for (size_t i : state->kin) {
     auto &b = bodies[i];
-    auto &tr = b.parent < 0 ? b.track : b.relative;
-    if (b.animated[b2] != 1) continue;
+    auto &tr = b.parent < 0 ? b.samples->track : b.samples->relative;
+    if (b.samples->animated[b2] != 1) continue;
     Vec3 pa(tr[a].p[0], tr[a].p[1], tr[a].p[2]), pb(tr[b2].p[0], tr[b2].p[1], tr[b2].p[2]);
     Quat q = to_quat(tr[a]).SLERP(to_quat(tr[b2]), u);
     RVec3 p(pa + (pb - pa) * u);
     if (b.parent >= 0) {
       // On recapture only the destination offset is meaningful.
-      if (b.animated[a] != 1) {
+      if (b.samples->animated[a] != 1) {
         p = RVec3(pb);
         q = to_quat(tr[b2]);
       }
       follow(*locks.TryGetBody(state->ids[b.parent]), *state->glue, b.parent, dt, p, q);
-      if (b.animated[a] != 1) {
-        auto &start = b.track[a];
+      if (b.samples->animated[a] != 1) {
+        auto &start = b.samples->track[a];
         RVec3 from(start.p[0], start.p[1], start.p[2]);
         p = from + (p - from) * u;
         q = to_quat(start).SLERP(q, u);
@@ -408,18 +432,18 @@ void Solver::step(int a, int k) {
     Vec3 delta(p + q * body.GetShape()->GetCenterOfMass() - body.GetCenterOfMassPosition());
     Vec3 omega = (q * body.GetRotation().Conjugated()).GetAngularVelocity(dt);
     if (!((delta / dt).Abs().ReduceMax() <= coordinate_limit && omega.Length() <= coordinate_limit))
-      throw std::runtime_error(b.name + ": track velocity out of range");
+      throw std::runtime_error(std::to_string(b.id) + ": track velocity out of range");
     if (delta.Length() > 2 * body.GetShape()->GetInnerRadius()) state->stats.fast_kinematic.add(i);
     bi.MoveKinematic(state->ids[i], p, q, dt);
   }
-  if (!state->fields.empty()) state->apply_fields(settings().f0 + b2);
+  if (!state->fields.empty()) state->apply_fields(tick, host);
   state->motions.clear();
   const BodyID *active = sys.GetActiveBodiesUnsafe(EBodyType::RigidBody);
   uint count = sys.GetNumActiveBodies(EBodyType::RigidBody);
   // Kinematic sheets can cross sleeping bodies without waking them.
   bool moving_panels = false;
   for (size_t i : state->panel_ids)
-    if (bodies[i].animated[b2] == 1) {
+    if (bodies[i].samples->animated[b2] == 1) {
       auto &panel = *locks.TryGetBody(state->ids[i]);
       if (!state->thin(i, panel.GetShape())) continue;
       if (panel.GetLinearVelocity() != Vec3::sZero() || panel.GetAngularVelocity() != Vec3::sZero()) {
@@ -433,8 +457,13 @@ void Solver::step(int a, int k) {
     active = state->all_bodies.data();
     count = uint(state->all_bodies.size());
   }
+  auto &before = state->glue->before;
+  std::fill(before.begin(), before.end(), fracture::Glue::Before{});
   for (uint j = 0; j < count; ++j) {
     Body *body = locks.TryGetBody(active[j]);
+    if (moving_panels && !body->IsInBroadPhase()) continue;
+    if (!before.empty())
+      before[body->GetUserData()] = {body->GetLinearVelocity(), body->GetAngularVelocity()};
     auto &b = bodies[body->GetUserData()];
     if ((moving_panels || surfaces.IsValid()) && body->IsDynamic()) {
       state->motions.push_back({body, body->GetCenterOfMassPosition(), body->GetRotation()});
@@ -443,11 +472,9 @@ void Solver::step(int a, int k) {
                     body->GetAngularVelocity().LengthSq() >= Square(double(b.angular_sleep))))
       body->ResetSleepTimer();
   }
-  size_t first_event = state->glue->events.size();
-  if (!state->chips.empty()) state->chip_solids.update(state->particle_frame(), {}, true);
   if (sys.Update(dt, 1, &state->temp, &state->jobs) != EPhysicsUpdateError::None) {
     throw std::runtime_error("Jolt ran out of collision capacity at frame " +
-                             std::to_string(state->settings.f0 + b2));
+                             std::to_string(tick));
   }
   if (moving_panels) state->panels.update(state->panel_frame(), {}, false);
   sweeps.clear();
@@ -624,23 +651,13 @@ void Solver::step(int a, int k) {
   if (k + 1 == steps) {
     for (size_t i : state->kin) {
       auto &b = bodies[i];
-      if (b.parent < 0 || b.animated[b2] != 1) continue;
-      auto &offset = b.relative[b2];
+      if (b.parent < 0 || b.samples->animated[b2] != 1) continue;
+      auto &offset = b.samples->relative[b2];
       RVec3 p(offset.p[0], offset.p[1], offset.p[2]);
       Quat q = to_quat(offset);
       follow(*locks.TryGetBody(state->ids[b.parent]), *state->glue, b.parent, 0, p, q);
       bi.SetPositionAndRotation(state->ids[i], p, q, EActivation::DontActivate);
     }
-  }
-  // Trace before glue replaces the bodies whose start poses we saved.
-  if (!state->chips.empty() || (settings().emits_dust() && k + 1 < steps)) {
-    auto poses = state->particle_frame();
-    if (!state->chips.empty()) {
-      state->chip_solids.update(poses, {}, false);
-      state->advance_chips(dt);
-    }
-    if (settings().emits_dust() && k + 1 < steps)
-      state->solids.record(poses);
   }
   state->stats.broken += state->glue->advance();
   for (auto &c : state->cons) {
@@ -669,14 +686,15 @@ void Solver::step(int a, int k) {
                     six->GetTotalLambdaMotorRotation().Abs().ReduceMax()});
     }
     if (m / dt >= c.break_force) {
-      if (c.authored_fixed && state->settings.needs_events()) {
-        auto *fixed = static_cast<FixedConstraint *>(c.c.GetPtr());
-        auto &a = *locks.TryGetBody(c.a);
-        state->glue->rupture(a.GetCenterOfMassTransform() * fixed->GetConstraintToBody1Matrix().GetTranslation(),
-                             unsigned(a.GetUserData()), unsigned(locks.TryGetBody(c.b)->GetUserData()));
-      }
+      size_t index = size_t(&c - state->cons.data());
+      auto *joint = static_cast<TwoBodyConstraint *>(c.c.GetPtr());
+      auto &a = *locks.TryGetBody(c.a);
+      state->glue->rupture(a.GetCenterOfMassTransform() * joint->GetConstraintToBody1Matrix().GetTranslation(),
+                           unsigned(a.GetUserData()), unsigned(locks.TryGetBody(c.b)->GetUserData()),
+                           index, c.authored_fixed && settings().needs_events(), m);
       c.c->SetEnabled(false);
       c.live = false;
+      state->breaks.push_back({index, tick});
       // Bullet only skips collisions between a constrained pair while the constraint is enabled
       // (btRigidBody::checkCollideWithOverride), so broken pieces collide again.
       if (filter->release(c.pair)) {
@@ -686,7 +704,7 @@ void Solver::step(int a, int k) {
       ++state->stats.broken;
     }
   }
-  if (settings().debris > 0) state->emit_chips(first_event);
+  if (!state->glue->strikes.empty()) state->split(tick, k+1);
 }
 
 }  // namespace physika::rigid

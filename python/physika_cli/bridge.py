@@ -36,8 +36,10 @@ def inspect_install(repair):
             if repair and enabled:
                 addon.executable()
             probe = subprocess.run([engine], capture_output=True, timeout=10)
-            runnable = probe.returncode == 1 and b"usage: physika_engine" in probe.stderr
-        except (OSError, subprocess.TimeoutExpired):
+            if probe.returncode == 1 and probe.stderr.startswith(b"ERROR "):
+                error = json.loads(probe.stderr[6:])
+                runnable = isinstance(error, dict) and error.get("code") == "cli.arguments"
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
     return dict(installed=(root / "blender_manifest.toml").is_file(), enabled=enabled,
                 engine=str(engine), engine_present=present, engine_runnable=runnable)
@@ -91,7 +93,7 @@ def process(source, output=None, frames=None, *, overwrite=False):
             try:
                 bpy.context.preferences.filepaths.save_version = 0
                 if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(
-                        filepath=str(stage), copy=True, relative_remap=not cross_drive):
+                        filepath=str(stage), copy=True, compress=True, relative_remap=not cross_drive):
                     raise RuntimeError(f"Cannot save {output}")
                 with bpy.data.libraries.load(str(stage)) as (project, _):
                     if scene.name not in project.scenes:

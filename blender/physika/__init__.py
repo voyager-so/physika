@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import json
@@ -12,10 +13,9 @@ from threading import Thread
 from time import perf_counter
 
 import bpy
-import numpy as np
 from bpy.app.handlers import persistent
 
-from . import cache, debris as chips, dust
+from . import cache, debris as chips, dust, take, impact
 from .records import debris, smoke, intent, remove, OWNERS
 from .schema import Error, help, public
 from .preview import preview
@@ -76,24 +76,6 @@ def executable():
     if not os.access(ENGINE, os.X_OK):
         ENGINE.chmod(ENGINE.stat().st_mode | 0o100)
     return ENGINE
-
-
-def read_motion(objects, first, last, path):
-    count = last - first + 1
-    with path.open("rb") as file:
-        if tuple(np.fromfile(file, np.int32, 2)) != (count, len(objects)):
-            raise ValueError("Unexpected engine output dimensions")
-        if os.fstat(file.fileno()).st_size != 8 + 28 * count * len(objects):
-            raise ValueError("Unexpected engine output size")
-        poses = np.fromfile(file, np.float32).reshape(count, len(objects), 7)
-    if not np.isfinite(poses).all():
-        raise ValueError("Engine returned non-finite motion")
-    q = poses[:, :, 3:]
-    if not np.allclose(np.einsum("ijk,ijk->ij", q, q), 1, atol=1e-4, rtol=0):
-        raise ValueError("Engine returned invalid rotations")
-    dots = np.einsum("ijk,ijk->ij", q[1:], q[:-1])
-    q[1:] *= np.cumprod(np.where(dots < 0, -1, 1), axis=0, dtype=np.int8)[:, :, None]
-    return poses
 
 
 def shared_collections(scene):
@@ -201,16 +183,17 @@ class _Bake:
         rows = intent()
         self.dust = [r for r in rows if r["kind"] == "smoke"]
         self.debris = [r for r in rows if r["kind"] == "debris"]
-        project = (self.destination or Path(bpy.data.filepath)).parent if self.dust else None
+        project = (self.destination or Path(bpy.data.filepath)).parent if self.dust or self.debris else None
         self.temp = tempfile.TemporaryDirectory(prefix="physika-", dir=project, ignore_cleanup_errors=True)
         root = Path(self.temp.name)
-        self.output = root / "result"
+        self.output = root / "result.vsim"
+        impact.clear(self.scene)
         cache.restore_parents(self.scene)
         (self.objects, self.first, self.last, self.animated, self.names,
-         host_fields, self.parents) = export(self.scene, root / "input", self.warnings.append, rows)
+         host_fields, self.parents) = export(self.scene, root / "input.vsim", self.warnings.append, rows)
         if host_fields:
             from .fields import HostSampler
-            self.sampler = HostSampler(self.scene, host_fields)
+            self.sampler = HostSampler(self.scene, host_fields, self.first)
         # Drain the dependency updates caused by removing the sampling
         # scene before we start watching for edits during the modal bake.
         context.view_layer.update()
@@ -220,7 +203,7 @@ class _Bake:
         global _mesh_cache
         if _mesh_cache is None:
             _mesh_cache = tempfile.TemporaryDirectory(prefix="physika-mesh-")
-        self.process = subprocess.Popen([engine, root / "input", self.output],
+        self.process = subprocess.Popen([engine, root / "input.vsim", self.output],
                                         env=dict(os.environ, PHYSIKA_MESH_CACHE=_mesh_cache.name),
                                         stdin=subprocess.PIPE if host_fields else subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -236,6 +219,8 @@ class _Bake:
                     self.requests.put(line)
                 elif line.startswith(b"PROGRESS "):
                     self.progress = line
+                elif line.startswith(b"WARNING "):
+                    self.warnings.append(line[8:].decode(errors="replace").strip())
                 elif line.startswith(b"ERROR "):
                     self.error = line.decode(errors="replace").strip()
                 elif line.startswith(b"DONE "):
@@ -264,6 +249,12 @@ class _Bake:
         self.process.wait()
         if self.process.returncode:
             if self.error:
+                if self.error.startswith("ERROR {"):
+                    detail = json.loads(self.error[6:])
+                    error = Error(detail["module"], "engine", detail["message"], detail["fix"])
+                    error.report = detail
+                    error.code = detail["code"]
+                    raise error
                 if self.error.startswith("ERROR budget "):
                     code, size, message = self.error[13:].split(" ", 2)
                     module, reason = code.split(".")
@@ -312,12 +303,27 @@ class _Bake:
         baked = perf_counter()
         global last_report
         try:
+            from .physika_vsim import Reader
+            # The file reader is independent of Blender. Keep every RNA
+            # access on the main thread while the native codec checks indexes.
+            with bake_resources(self.scene, len(self.objects)), ThreadPoolExecutor(1) as pool:
+                loading = pool.submit(Reader, self.output)
+                roots = cache.roots(self.scene)
+                previous = dust.cached(self.scene, chips.generated)
+                reader = loading.result()
+                changing = previous or self.debris or self.dust or bpy.data.volumes
+                if changing:
+                    take.check_slots(self.scene, reader.manifest["slots"], roots)
             with (bake_resources(self.scene, len(self.objects)),
-                  dust.install(self.dust, self.output, self.scene, self.first, self.last, self.destination) as commit_dust,
-                  chips.install(self.scene, self.output / "chips", summary["chips"] if self.debris else 0)):
-                path = self.output / "motion" if self.dust or self.debris else self.output
-                poses = read_motion(self.objects, self.first, self.last, path)
-                with cache.install(self.scene, self.objects, poses, self.animated, self.first, self.parents):
+                  dust.install(self.dust, reader, self.scene, self.first, self.last, self.destination) as commit_dust,
+                  chips.install(self.scene, reader, summary["chips"] if self.debris else 0,
+                                self.first, self.last, self.destination, previous) as commit_chips):
+                if changing:
+                    roots = cache.roots(self.scene)
+                poses = take.motion(reader, self.scene, roots, self.objects, self.last - self.first + 1)
+                with (impact.install(self.scene, reader, self.first, self.output, len(self.objects)),
+                      cache.install(self.scene, self.objects, poses, self.animated, self.first, self.parents,
+                                    cache.roots(self.scene) if impact.CACHE in self.scene else roots)):
                     timings = dict(export=self.exported-self.start, engine=baked-self.exported,
                                    cache=perf_counter()-baked)
                     emitted = summary["emitted_chips"] if self.debris else []
@@ -328,11 +334,14 @@ class _Bake:
                     modules = dict(rigid=dict(bodies=len(self.objects), breaks=breaks),
                                    smoke=dict(records=len(self.dust)), debris=dict(records=len(self.debris), count=sum(emitted)))
                     report = dict(ok=True, modules=modules, outputs=_outputs(self.scene),
-                                  resumable=False, take=None, peak_bytes=None,
+                                  resumable=False, take=None, peak_bytes=summary.get("peak_bytes"),
                                   bodies=len(self.objects), frames=self.last - self.first + 1,
                                   breaks=breaks, warnings=self.warnings, timings=timings)
                     if self.save:
-                        self.save(report, commit_dust)
+                        def commit():
+                            commit_dust()
+                            commit_chips()
+                        self.save(report, commit)
         except OSError as exc:
             if getattr(exc, "winerror", None) in (3, 206):
                 raise RuntimeError("Cannot access the cache path. Save the scene in a shorter, writable path.") from exc
@@ -449,7 +458,7 @@ def scene_updated(scene, graph):
 def _can_clear(context):
     return (active_bake is None and context.scene and context.scene.is_editable
             and context.mode == 'OBJECT' and (baked(context.scene)
-                                               or cache.PARENTS in context.scene or any(dust.generated(context.scene))
+                                               or impact.CACHE in context.scene or cache.PARENTS in context.scene or any(dust.generated(context.scene))
                                                or chips.CACHE in context.scene or any(chips.generated(context.scene))))
 
 
@@ -466,6 +475,7 @@ def clear(scene=None):
             with context.temp_override(point_cache=sc.rigidbody_world.point_cache):
                 if 'FINISHED' not in bpy.ops.ptcache.free_bake():
                     raise RuntimeError("Could not free bake")
+        impact.clear(sc)
         cache.restore_parents(sc)
     dust.retire(links)
 

@@ -2,7 +2,8 @@ Physika is licensed in parts.
 
 The engine (engine/) and the physika command-line package (python/) are dual-licensed under the
 MIT licence (engine/LICENSE-MIT) or the Apache License, Version 2.0 (engine/LICENSE-APACHE), at
-your option.
+your option. The third-party headers in engine/third_party/ keep their own licences, listed in
+engine/NOTICE.
 
 The Blender add-on (blender/physika/) is licensed under the GNU General Public License, version 3
 or any later version (blender/physika/LICENSE), as Blender requires of add-ons.

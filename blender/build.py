@@ -85,6 +85,7 @@ def build():
         blender = os.environ.get("BLENDER", "/Applications/Blender.app/Contents/MacOS/Blender")
     subprocess.run(args, check=True)
     subprocess.run(["cmake", "--build", "engine/build", "--parallel", str(min(32, os.cpu_count() or 1))], check=True)
+    subprocess.run(["ctest", "--test-dir", "engine/build", "--output-on-failure"], check=True)
     engine = "physika_engine" + (".exe" if os.name == "nt" else "")
     Path("dist").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path("dist").resolve()) as tmp:
@@ -94,8 +95,8 @@ def build():
         if source.is_symlink() or (source / "api.py").is_symlink():
             raise ValueError(source)
         for name in ("LICENSE", "__init__.py", "blender_manifest.toml",
-                     "cache.py", "debris.py", "dust.py", "export.py", "fields.py", "fracture.py", "preview.py",
-                     "records.py", "schema.py"):
+                     "cache.py", "debris.py", "dust.py", "export.py", "fields.py", "fracture.py", "impact.py", "preview.py",
+                     "cut.py", "records.py", "relief.py", "schema.py", "physika_vsim.py", "identity.py", "intent_v2.py", "take.py"):
             if (source / name).is_symlink():
                 raise ValueError(name)
             shutil.copyfile(source / name, addon / name)
@@ -106,6 +107,7 @@ def build():
         binary = addon / "bin" / target
         binary.mkdir(parents=True)
         shutil.copy2(Path("engine/build") / engine, binary)
+        shutil.copy2(Path("engine/build/physika_vsim_native.bin"), binary)
         for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE"):
             shutil.copyfile(Path("engine") / name, addon / "bin" / name)
         shutil.copyfile("engine/build/_deps/manifold-src/LICENSE", addon / "bin/Manifold-LICENSE.txt")

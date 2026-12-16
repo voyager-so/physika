@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Prepare native rigid bodies and Fixed bonds from a closed mesh."""
 import math
-import subprocess
-import tempfile
 
 import bpy
 from mathutils import Vector
 from mathutils.geometry import barycentric_transform
 
-from .schema import FRACTURE as MATERIALS, DEFAULT, CUT, Error, public
+from . import relief as surfaces
+from .schema import FRACTURE as MATERIALS, DEFAULT, CUT, SURFACE, Error, public
 
 BREAK_REFERENCE_HZ = 240
 
 
-def cut(engine, source, style, count, seed):
+def geometry(source):
     mesh = source.data
     mesh.calc_loop_triangles()
     if len(mesh.vertices) < 4 or len(mesh.loop_triangles) < 4:
@@ -24,35 +23,15 @@ def cut(engine, source, style, count, seed):
     if local.determinant() <= 0:
         raise ValueError("Apply negative scale and check face normals before fracturing")
     positions = [local @ v.co for v in mesh.vertices]
-    pieces, bonds = {}, []
-    # Spool the interchange so dense meshes do not also live in memory
-    # as complete input and output strings alongside the parsed geometry.
-    with tempfile.TemporaryFile("w+t") as request, tempfile.TemporaryFile("w+t") as response:
-        print(style, count, seed, len(positions), len(mesh.loop_triangles), file=request)
-        for p in positions:
-            print(*p, file=request)
-        for tri in mesh.loop_triangles:
-            print(*tri.vertices, file=request)
-        request.seek(0)
-        result = subprocess.run([engine, "--fracture"], stdin=request, stdout=response,
-                                stderr=subprocess.PIPE, text=True)
-        if result.returncode:
-            raise ValueError(result.stderr.strip() or "Fracture engine failed")
-        response.seek(0)
-        for line in response:
-            tag, idx, *values = line.split()
-            if tag == "bond":
-                bonds.append((int(idx), int(values[0]), float(values[1])))
-                continue
-            volume, n = float(values[0]), int(values[1])
-            coords = iter(map(float, values[2:2+3*n]))
-            vertices = [Vector(v) for v in zip(coords, coords, coords)]
-            indices = iter(map(int, values[2+3*n:]))
-            faces = list(zip(indices, indices, indices, indices))
-            center = sum(vertices, Vector()) / n
-            pieces[int(idx)] = volume, center, [v-center for v in vertices], faces
-    if len(pieces) < 2 or not bonds or any(a not in pieces or b not in pieces for a, b, _ in bonds):
-        raise ValueError("No connected fracture cells. Try a different seed or more sites")
+    return rotation, positions
+
+
+def cut(engine, source, style, count, seed):
+    mesh = source.data
+    rotation, positions = geometry(source)
+    from .cut import cells
+    pieces, bonds = cells(engine, style, count, seed, positions,
+                          [t.vertices[:] for t in mesh.loop_triangles], Vector)
     return rotation, pieces, bonds, positions
 
 
@@ -90,10 +69,15 @@ class PHYSIKA_OT_fracture(bpy.types.Operator):
     material: bpy.props.EnumProperty(name="Material", items=[
         ('concrete', "Concrete", "Irregular three-dimensional cells"),
         ('wood', "Wood", "Long splinters along the longest local dimension"),
+        ('stone', "Stone", "Coarse mineral fractures"),
         ('glass', "Glass", "Through-thickness cracks concentrated at the pane centre")])
     count: bpy.props.IntProperty(name="Sites", **CUT["count"])
     strength: bpy.props.FloatProperty(name="Strength multiplier", **CUT["strength"])
     seed: bpy.props.IntProperty(name="Seed", **CUT["seed"])
+
+    detail: bpy.props.IntProperty(name="Render detail", default=-1, min=-1, max=CUT["detail"]["max"],
+                                  description="Subdivision levels, -1 for automatic, 0 for flat cuts")
+    relief: bpy.props.FloatProperty(name="Relief multiplier", **CUT["relief"])
 
     @classmethod
     def poll(cls, context):
@@ -106,7 +90,8 @@ class PHYSIKA_OT_fracture(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            result = fracture(material=self.material, count=self.count, seed=self.seed, strength=self.strength)
+            result = fracture(material=self.material, count=self.count, seed=self.seed, strength=self.strength,
+                              detail=None if self.detail == -1 else self.detail, relief=self.relief)
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -116,7 +101,7 @@ class PHYSIKA_OT_fracture(bpy.types.Operator):
 
 @public("fracture", "Use a closed editable mesh in Object Mode and check fracture parameters.")
 def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=CUT["seed"]["default"],
-             strength=CUT["strength"]["default"]):
+             strength=CUT["strength"]["default"], mode="precut", min_size=0.05, detail=None, relief=1.):
     context = bpy.context
     from . import executable, _check_scene, shared_collections
     src = obj if obj is not None else context.active_object
@@ -124,22 +109,8 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
     if (not isinstance(src, bpy.types.Object) or src.type != 'MESH' or not src.is_editable
             or context.view_layer.objects.get(src.name) != src):
         raise ValueError("Pass an editable mesh object in the active view layer, e.g. bpy.context.object")
-    if not isinstance(material, str) or material not in MATERIALS:
-        raise Error("fracture", "unsupported", f"Unknown material {material!r}.",
-                    "Choose from " + ", ".join(MATERIALS), path="material")
-    if type(count) is not int or not CUT["count"]["min"] <= count <= CUT["count"]["max"]:
-        raise ValueError("Fracture count must be an integer from 2 to 50000")
-    try:
-        value = None if isinstance(strength, (bool, str, bytes)) else float(strength)
-        if value is not None and strength < 0:  # before rounding: a tiny negative becomes -0.0
-            value = None
-    except (TypeError, ValueError, ArithmeticError):  # ArithmeticError: overflow, Decimal NaN
-        value = None
-    if value is None or not (value >= 0 and math.isfinite(value)):
-        raise ValueError("Fracture strength must be a finite nonnegative number")
-    strength = value
-    if type(seed) is not int or not CUT["seed"]["min"] <= seed <= CUT["seed"]["max"]:
-        raise ValueError("Fracture seed must be an integer from 0 to 2147483647")
+    from .cut import validate
+    strength = validate(material, count, strength, seed, detail, relief)
     context.view_layer.update()
     scene = context.scene
     world = scene.rigidbody_world
@@ -162,13 +133,40 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
             if not bpy.ops.rigidbody.object_remove.poll():
                 raise ValueError(f"{src.name}: enable the object in the viewport so Blender can remove its rigid body")
     from .records import source, KEY, PARENT
-    rotation, pieces, bonds, positions = cut(executable(), src, material.upper(), count, seed)
+    if mode not in ("impact", "precut"):
+        raise ValueError("Choose impact or precut fracture")
+    if mode == "impact":
+        if detail is not None or relief != 1.:
+            raise ValueError("Render detail and relief apply to precut fracture")
+        if type(min_size) not in (int, float) or not (0 < min_size < math.inf):
+            raise ValueError("min_size must be positive and finite in metres")
+        if count != CUT["count"]["default"]:
+            raise ValueError("Use min_size instead of count for impact fracture")
+        if src.hide_render or src.hide_viewport or any(src.lock_location) or any(src.lock_rotation):
+            raise ValueError("Use a visible, unlocked impact source")
+        _, positions = geometry(src)
+        volume = sum(positions[a].dot(positions[b].cross(positions[c]))
+                     for a, b, c in (tri.vertices for tri in src.data.loop_triangles)) / 6
+        if volume <= 0:
+            raise ValueError("Impact fracture requires positive volume and outward normals")
+        if not src.rigid_body:
+            with context.temp_override(active_object=src, object=src):
+                bpy.ops.rigidbody.object_add()
+            src.rigid_body.mass = volume * MATERIALS[material][0]
+        src.rigid_body.collision_shape = 'CONVEX_HULL'
+        src.rigid_body.use_margin = True
+        src.rigid_body.collision_margin = 0
+        src["physika_fracture_material"] = material
+        src["physika_impact"] = dict(strength=strength, seed=seed, minimum=min_size)
+        return dict(ok=True, mode=mode, pieces=1, bonds=0)
+    style = "CONCRETE" if material == "stone" else material.upper()
+    rotation, pieces, bonds, positions = cut(executable(), src, style, count, seed)
 
     density, stress = MATERIALS[material]
     if src.rigid_body:
         density = src.rigid_body.mass / sum(p[0] for p in pieces.values())
     mass = bpy.types.RigidBodyObject.bl_rna.properties["mass"]
-    # Match the body mass range in engine/core/read_scene.cpp as well as RNA.
+    # Match the body mass range in engine/world/rigid.cpp as well as RNA.
     low, high = max(mass.hard_min, 1e-12), min(mass.hard_max, 1e9)
     for piece in pieces.values():
         kg = piece[0] * density
@@ -185,6 +183,28 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
     threshold = bpy.types.RigidBodyConstraint.bl_rna.properties["breaking_threshold"]
     if any(not strength * stress * area / BREAK_REFERENCE_HZ <= threshold.hard_max for *_, area in bonds):
         raise ValueError("Bond strength outside Blender's range. Lower the fracture strength")
+    if detail is None:
+        triangles = sum(len(p[3]) for p in pieces.values())
+        # First split gives three quads per triangle. Each further split gives
+        # four per quad. Keep one split even for large casts to sample each cut.
+        detail = max(1, min(5, 1 + int(math.log(6_000_000 / (6 * triangles), 4))))
+    group = None
+    neighbours = {}
+    if (detail and relief) or material == "glass":
+        if material == "glass":
+            neighbours = {i: [] for i in pieces}
+        surfaces.match(pieces, bonds, neighbours)
+        degree = max(map(len, neighbours.values()), default=0)
+        # Match the cutter's solid bounds even if the source has loose vertices.
+        used = {loop.vertex_index for loop in src.data.loops}
+        bounds = [(min(a), max(a)) for a in zip(*(positions[i] for i in used))]
+        span = [hi - lo for lo, hi in bounds]
+        centre = [(lo + hi) * .5 for lo, hi in bounds]
+        size = (sum(p[0] for p in pieces.values()) / len(pieces)) ** (1 / 3)
+        names = surfaces.attribute_names(src.data)
+        group = surfaces.group(material, SURFACE[material], centre, span, min(size, min(span)), detail if relief else 0,
+                               relief if detail else 0, names, degree, src)
+
     origin = src.matrix_world.translation.copy()
     src["physika_fracture_material"] = material
     source(src)
@@ -195,8 +215,10 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
     scene.collection.children.link(collection)
     for index, (volume, center, vertices, faces) in pieces.items():
         mesh = bpy.data.meshes.new(src.name + " shard")
-        mesh.from_pydata(vertices, [], [face[1:] for face in faces])
+        mesh.from_pydata([v-center for v in vertices], [], [face[1:] for face in faces])
         surface(src, mesh, center, faces, positions)
+        if group:
+            surfaces.attributes(mesh, vertices, faces, names, degree)
         obj = template.copy() if template else bpy.data.objects.new(mesh.name, mesh)
         obj.data = mesh
         if template:
@@ -208,11 +230,16 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
         if template is None:
             layer.objects.active = template = obj
             bpy.ops.rigidbody.object_add()
+            if group and not neighbours:
+                mod = obj.modifiers.new("Fracture surface", 'NODES')
+                mod.node_group = group
+                mod.show_viewport = False
         obj.location = origin + rotation @ center
         obj.rotation_mode = 'QUATERNION'
         obj.rotation_quaternion = rotation
         rb = obj.rigid_body
         rb.collision_shape = 'CONVEX_HULL'
+        rb.mesh_source = 'BASE'
         rb.use_margin = False
         rb.mass = density * volume
         if src.rigid_body:
@@ -221,6 +248,8 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
                          "deactivate_linear_velocity", "deactivate_angular_velocity"):
                 setattr(rb, prop, getattr(src.rigid_body, prop))
         objects[index] = obj
+    if neighbours:
+        surfaces.bind_neighbours(group, collection, neighbours, objects, pieces)
     for a, b, area in bonds:
         obj = link.copy() if link else bpy.data.objects.new(src.name + " bond", None)
         collection.objects.link(obj)

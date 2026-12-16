@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Scene declarations and their lowering to the rigid solver's effect streams."""
 import json
-from uuid import uuid4
+from secrets import token_hex
 
 import bpy
 
-from .schema import Error, defaults, expand, help, public, validate_rows
+from . import schema
+from .schema import Error, bad, help, public, validate_rows
 
 KEY = "physika_source"
 OWNERS = "physika_sources"
@@ -22,33 +23,60 @@ def editable():
 
 
 def source(obj):
-    # Scene ID pointers are authoritative. Blender remaps them on full copy
-    # and append. Two appended scenes may legitimately share a source UUID.
-    scene = editable()
-    if OWNERS not in scene:
-        scene[OWNERS] = {}
-    owners = scene[OWNERS]
-    key = obj.get(KEY)
-    if isinstance(key, str) and key:
-        if owners.get(key) == obj:
-            return key
-        bindings = [s[OWNERS][key] for s in bpy.data.scenes if key in s.get(OWNERS, {})]
-        if key in owners:
-            # Alias only in this scene. Never rewrite either owning scene.
-            alias = next((k for k, owner in owners.items() if owner == obj), None)
-            if alias:
-                return alias
-            key = uuid4().hex if obj in bindings else None
-        elif bindings and obj not in bindings:
-            key = None
-    if not isinstance(key, str) or not key:
-        key = obj[KEY] = uuid4().hex
-    owners[key] = obj
-    return key
+    return Sources(editable(), 1)(obj)
 
 
-def bad(kind, message):
-    return Error(kind, "bad_target", message, "Use unique editable meshes in the active scene.", path="targets")
+class Sources:
+    """Resolve a batch against one scene, including aliases of linked objects."""
+    def __init__(self, scene, count):
+        if not scene.is_editable:
+            raise Error("intent", "read_only", "The active scene is linked.", "Append the scene before editing it.")
+        if OWNERS not in scene:
+            scene[OWNERS] = {}
+        self.owners = scene[OWNERS]
+        self.aliases = None
+        self.tokens = token_hex(16 * count)
+        self.offset = 0
+
+    def token(self):
+        i = self.offset
+        self.offset += 32
+        return self.tokens[i:i+32] or token_hex(16)
+
+    def alias(self, obj):
+        if self.aliases is None:
+            self.aliases = {}
+            for key, owner in self.owners.items():
+                self.aliases.setdefault(owner, key)
+        return self.aliases.get(obj)
+
+    def __call__(self, obj):
+        # Scene ID pointers are authoritative. Blender remaps them on full copy
+        # and append. Two appended scenes may legitimately share a source UUID.
+        owners = self.owners
+        if not obj.is_editable or obj.override_library:
+            alias = self.alias(obj)
+            if not alias:
+                alias = self.token()
+                owners[alias] = obj
+            return alias
+        key = obj.get(KEY)
+        if isinstance(key, str) and key:
+            if owners.get(key) == obj:
+                return key
+            bindings = [s[OWNERS][key] for s in bpy.data.scenes if key in s.get(OWNERS, {})]
+            if key in owners:
+                # Alias only in this scene. Never rewrite either owning scene.
+                alias = self.alias(obj)
+                if alias:
+                    return alias
+                key = self.token() if obj in bindings else None
+            elif bindings and obj not in bindings:
+                key = None
+        if not isinstance(key, str) or not key:
+            key = obj[KEY] = self.token()
+        owners[key] = obj
+        return key
 
 
 @public("intent", "Read records from the active scene.")
@@ -96,36 +124,10 @@ def declare(kind, targets, name, material, overrides):
             raise bad(kind, "Expected one or more scene meshes.")
     except (TypeError, ReferenceError):
         raise bad(kind, "Invalid or deleted target.") from None
-    first = objects[0]
     rows = intent()
-    implicit = name is None
-    if implicit:
-        name = first.name
-    if not isinstance(name, str) or not name.strip():
-        raise Error(kind, "invalid_name", "Empty or invalid name.", "Use a nonempty string.", path="name")
-    preset, params = defaults(kind, first)
-    if material is None:
-        material = preset
-    values = expand(kind, material, {**params, **overrides})
-    if len(set(objects)) != len(objects):
-        raise bad(kind, "Duplicate source.")
-    keys = [source(o) for o in objects]
-    if implicit:
-        previous = json.loads(scene.get(NAMES, "{}")).get(kind + ":" + keys[0])
-        used = {r["name"] for r in rows if r["kind"] == kind}
-        if any(r["kind"] == kind and r["name"] == previous and r["targets"][0] == keys[0] for r in rows):
-            name = previous
-        elif name in used:
-            name = next(f"{first.name}.{i:03}" for i in range(1, len(used)+1)
-                        if f"{first.name}.{i:03}" not in used)
-    row = dict(kind=kind, name=name, targets=keys, material=material, **values)
-    for i, old in enumerate(rows):
-        if (old["kind"], old["name"]) == (kind, name):
-            rows[i] = row
-            break
-    else:
-        rows.append(row)
-    save(rows, row if implicit else None)
+    names = json.loads(scene.get(NAMES, "{}"))
+    row = schema.declare(rows, names, lambda n: Sources(scene, n), kind, objects, name, material, overrides)
+    save(rows, row if name is None else None)
     return row
 
 
@@ -139,19 +141,20 @@ def smoke(targets, name=None, material=None, **overrides):
     return declare("smoke", targets, name, material, overrides)
 
 
-def lower(scene, ids, rows, emitters):
+def validate_targets(scene, ids, rows, emitters):
     if not rows:
         return []
     owners = scene.get(OWNERS, {})
     fragments = {}
     for obj in ids:
         parent = obj.get(PARENT)
-        if isinstance(parent, bpy.types.Object):
+        seen = {obj}
+        while isinstance(parent, bpy.types.Object) and parent not in seen:
             fragments.setdefault(parent, []).append(ids[obj])
-    lines = []
+            seen.add(parent)
+            parent = parent.get(PARENT)
     for row in rows:
         kind = row["kind"]
-        selected = set()
         for key in row["targets"]:
             obj = owners.get(key)
             if not isinstance(obj, bpy.types.Object) or scene.objects.get(obj.name) != obj:
@@ -162,11 +165,3 @@ def lower(scene, ids, rows, emitters):
             if not indices.intersection(emitters):
                 raise Error(kind, "bad_target", f"{obj.name} cannot emit {kind}.", help(kind)["targets"],
                             path="targets", target=obj.name, record=row["name"])
-            selected.update(indices)
-        material = row["material"].removesuffix("_dust").upper()
-        if kind == "smoke":
-            fields = ["dust", material, row["voxel"], row["amount"], row["turbulence"]]
-        else:
-            fields = ["chips", material, row["amount"]]
-        lines.append(" ".join(map(str, [*fields, *sorted(selected)])))
-    return lines

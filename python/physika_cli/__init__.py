@@ -161,6 +161,12 @@ def main():
     try:
         if args.command == "help":
             data = help(args.module)
+        elif args.command == "inspect" and (args.scene.suffix.lower() == ".vsim" or
+                                           args.scene.name == "manifest.json" and
+                                           (args.scene.expanduser().parent / "scene.json").is_file()):
+            import physika_vsim
+            path = args.scene.expanduser()
+            data = physika_vsim.inspect(path.parent if path.name == "manifest.json" else path)
         elif args.command == "inspect" and args.scene.suffix.lower() == ".json":
             data = inspect(json.loads(args.scene.expanduser().read_text(encoding="utf8")))
         else:

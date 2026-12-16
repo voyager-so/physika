@@ -11,7 +11,8 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/GroupFilter.h>
-#include <random>
+#include <Jolt/Core/FPException.h>
+#include <exception>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -92,39 +93,71 @@ struct ActiveField : Field {
 };
 
 struct Solver::State {
+  std::vector<Shard> births;
+  std::vector<size_t> roots;
+  std::set<size_t> live_shards;
+  struct ImpactCut {
+    int tick, end;
+    size_t parent;
+    std::array<double, 3> point;
+    double energy;
+    Vec3 origin;
+    Quat rotation;
+  };
+  uint64_t shard_bytes = 0;
+  std::vector<ImpactCut> impacts;
+  void split(int tick, int end);
+  void spawn(const ImpactCut &, const std::vector<fracture::Part> &);
+  void retire(size_t i, int end);
   Settings settings;
-  std::vector<BodyRec> bodies;
+  std::vector<PieceSetup> bodies;
   std::vector<BodyID> ids;
   Stats stats;
   AABox bounds;
   TempAllocatorImplWithMallocFallback temp{scratch_bytes};
   JobSystemThreadPool jobs;
+  template<class Evaluate>
+  void parallel_ranges(const char *name, size_t size, size_t count, Evaluate evaluate) {
+    if (count <= 1) {
+      evaluate(0, size);
+    } else {
+      std::vector<std::exception_ptr> errors(count);
+      auto run = [&](size_t i) {
+        // Jolt enables hardware traps on some workers. Let the solver
+        // report invalid arithmetic just as it does on the calling thread.
+        [[maybe_unused]] FPExceptionDisableOverflow overflow;
+        [[maybe_unused]] FPExceptionDisableInvalid invalid;
+        [[maybe_unused]] FPExceptionDisableDivByZero divide;
+        try {
+          evaluate(i * size / count, (i + 1) * size / count);
+        } catch (...) {
+          errors[i] = std::current_exception();
+        }
+      };
+      auto *barrier = jobs.CreateBarrier();
+      for (size_t i = 0; i < count; ++i)
+        barrier->AddJob(jobs.CreateJob(name, Color::sGreen, [&run, i] { run(i); }));
+      jobs.WaitForJobs(barrier);
+      jobs.DestroyBarrier(barrier);
+      for (auto &error : errors) if (error) std::rethrow_exception(error);
+    }
+  }
+
   BPLayerInterfaceImpl bpl;
   ObjectVsBroadPhaseLayerFilterImpl ovb;
   ObjectLayerPairFilterImpl olp;
   std::unique_ptr<fracture::Glue> glue;
   PhysicsSystem sys;
-  struct Chip {
-    Vec3 p, v, angles, spin, scale;
-    int material;
-    bool asleep = false;
-  };
-  std::vector<Chip> chips;
   dust::Solids chip_solids, panels;
   std::vector<size_t> panel_ids;
   bool thin(size_t i, const Shape *shape) const {
     const auto &b = bodies[i];
     const auto &ps = sys.GetPhysicsSettings();
-    return b.shape.kind == "MESH" || shape->GetInnerRadius() - (b.use_margin ? b.margin : 0)
+    return b.shape->kind == "MESH" || shape->GetInnerRadius() - (b.use_margin ? b.margin : 0)
         <= ps.mMaxPenetrationDistance * ps.mBaumgarte;
   }
   BodyIDVector all_bodies;
-  void append_animated(Frame &) const;
-  Frame particle_frame() const;
   Frame panel_frame() const;
-  void advance_chips(float dt);
-  void emit_chips(size_t first);
-  std::mt19937 chip_rng{7163};
   Ref<PairFilter> filter = new PairFilter();
   std::unordered_map<std::string, RefConst<Shape>> shape_cache;
   dust::Solids solids;
@@ -150,23 +183,30 @@ struct Solver::State {
   void index_statics();
   bool near_static(Vec3 origin, Vec3 delta, float fraction) const;
   std::vector<ConstraintRec> cons;
+  struct Break { size_t link; int64_t tick; };
+  std::vector<Break> breaks;
+  struct Anchor { Vec3 center; Quat rotation; };
+  std::vector<Anchor> releases;
+  size_t next_release = 0;
   std::unordered_map<size_t, Ref<Constraint>> axis_locks;
   void update_locks(size_t i);
   std::map<int, Changes> changes;
   std::map<int, std::map<size_t, ConstraintRec>> replacements;
   std::map<size_t, ActiveField> fields;
-  HostSampler sample_host;
   void refresh(BodyID id) {
     auto &bi = sys.GetBodyInterfaceNoLock();
     bi.InvalidateContactCache(id);
     if (bi.GetMotionType(id) == EMotionType::Dynamic) bi.ActivateBody(id);
   }
-  void apply_fields(int frame);
+  void apply_fields(int frame, const HostSampler &sample_host);
   struct Resize { size_t index; Vec3 start, end; };
   std::vector<Resize> resizing;
+  // Only animated resizing creates intermediate geometry within a tick.
+  std::vector<RefConst<Shape>> collider_shapes;
   void reshape(size_t i);
+  void resize_step(float fraction);
   void apply_changes(int frame);
-  ConstraintRec make_constraint(Joint c, size_t a, size_t b, float dt);
+  ConstraintRec make_constraint(LinkSetup c, size_t a, size_t b, float dt);
   struct Sweep { Body *body; RVec3 from; const Shape *shape; Vec3 offset; Quat rotation; };
   std::vector<Sweep> sweeps;
   struct Motion { Body *body; Vec3 from; Quat rotation; };
@@ -174,12 +214,11 @@ struct Solver::State {
   std::vector<uint> query_hits, candidates;
   std::vector<size_t> recorded, kin;
 
-  State(Scene scene, int threads);
-  RefConst<Shape> make_shape(const BodyRec &b, float margin, bool dynamic, bool cache = true);
-  MassProperties dynamic_mass(const Shape *shape, float target, const std::string &name) const;
-  void add_body(uint i);
-  void add_constraints(std::vector<Joint> &joints,
-                       const std::unordered_map<std::string, size_t> &by_name);
+  State(RigidSetup scene, int threads);
+  RefConst<Shape> make_shape(const PieceSetup &b, float margin, bool dynamic, bool cache = true);
+  MassProperties dynamic_mass(const Shape *shape, float target, uint64_t id) const;
+  void add_body(uint i, const float *v, const float *w);
+  void add_constraints(std::vector<LinkSetup> &joints);
 };
 
 }  // namespace physika::rigid

@@ -54,7 +54,12 @@ class CustomBuildHook(BuildHookInterface):
             if tag == "linux":
                 tag = linux_tag(extension.read(engine))
         schema = root / "blender/physika/schema.py"
+        build_data["force_include"][str(schema.with_name("physika_vsim.py"))] = "physika_vsim.py"
+        native = root / "engine/build/physika_vsim_native.bin"
+        build_data["force_include"][str(native)] = native.name
         build_data["force_include"][str(schema)] = "physika_cli/schema.py"
+        for name in ("cut", "identity", "intent_v2", "api"):
+            build_data["force_include"][str(schema.with_name(name + ".py"))] = f"physika/{name}.py"
         build_data["tag"] = "py3-none-" + tag
         build_data["pure_python"] = False
         build_data["force_include"][str(archive)] = "physika_cli/extension.zip"

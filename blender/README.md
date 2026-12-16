@@ -1,4 +1,4 @@
-# Physika 0.1.0
+# Physika 0.2.0
 
 [Install](../README.md#install) · [CLI](../python/README.md) · [Agent API](../skills/physika/SKILL.md) · [Engine format](../engine/README.md)
 
@@ -8,7 +8,7 @@ Blender 4.5+. Extension GPL-3.0-or-later. Engine MIT OR Apache-2.0 with Jolt 5.7
 
 Most users [install from PyPI](../README.md#install). To build the extension yourself, use Python 3.10+ (install `tomli==2.2.1` on 3.10), CMake, Ninja and C++17. Set `BLENDER` if Blender is outside Applications on macOS or off PATH elsewhere.
 On Windows use an x64 Visual Studio developer shell. Run `python3 blender/build.py` from the repository root.
-It fetches dependencies and packages the host engine in `dist/physika-0.1.0.zip`.
+It fetches dependencies and packages the host engine in `dist/physika-0.2.0.zip`.
 Select the ZIP in Preferences → Add-ons → menu → Install from Disk and enable Physika.
 
 ## Use
@@ -35,16 +35,88 @@ Choose **Fracture Active Mesh** or call `bpy.ops.physika.fracture(material="glas
 Fracture hides the original and joins visible shards with breakable Fixed bonds. Undo changes the cut.
 Clear frees motion and keeps shards editable.
 
-The concrete preset uses irregular cells, wood follows the longest local axis and glass cuts through the shortest with
+Concrete and stone use irregular cells, wood follows the longest local axis and glass cuts through the shortest with
 central clustering. Strength scales bond force by shared area. Shards divide active mass by volume or use preset
 density. Exteriors retain materials and UVs. Cuts use the active material without UV unwrap. Convex collision
-hulls can bridge gaps. Disconnected cells are rejected. Large cuts run synchronously.
+hulls can bridge gaps. Disconnected cells and unmatched detailed cut boundaries are rejected. Large cuts run synchronously.
+
+For a close-up, try `v.fracture(wall, material="stone", count=64, detail=5, relief=1.2)`.
+Concrete has fine chips, stone has broader ridges, wood pulls bundles of fibres along
+the longest local axis and glass has curved ridges with fine hackle marks radiating
+from the pane centre. The outer skin stays fixed. Keep the hidden original mesh unchanged. The render
+modifier uses it to taper relief near the outside surface. Stone inherits concrete debris. Inspect the preset
+values with `v.help("fracture")`.
+
+- `detail` sets subdivision levels from 0 to 6. The default chooses 1–5 by total triangle
+  count. Each extra level roughly quadruples render geometry. Use 0 for flat cuts.
+- `relief` multiplies displacement from 0 to 2, default 1. Reduce it for thin walls or
+  slivers where displaced faces can fold through one another.
+
+The saved blend renders with native Geometry Nodes even without Physika. The viewport and
+collision hulls use coarse geometry. Enable the Fracture surface modifier in the viewport
+to inspect detail. Keep the node group shared across the cut so opposite faces agree.
+Collision ignores render relief, so small protrusions can overlap on contact.
+
+Glass hides joined internal faces to avoid refraction before separation. Each rigid
+shard has a Glass surface child that shares its mesh and renders the cut. Keep them
+together. Use the rigid parent for debris and smoke. To inspect the detail, show the child in the viewport and hide the coarse
+mesh from view without disabling the parent transform.
+Move a piece away from its neighbours to inspect its cuts. Hiding neighbours alone
+keeps their interfaces closed. Use surface transmission for glass. A volume shader
+can give incorrect absorption where a ray enters one shard and leaves another.
 
 Intact groups can crack under their own weight, on bearings or during impact.
 Place Fixed joints at the shared faces. A longer span or thinner section
 increases bending stress. Join columns to floors explicitly where they should
 carry moments. Check a few frames under gravity before adding a driver.
 Starting gaps can cause sharp impacts as the structure settles.
+
+### Breaking on impact
+
+Use the same agent call with `mode="impact"` for an initially intact object.
+For example, drop a closed mesh onto a passive floor in a saved scene.
+
+```python
+import bpy, physika as v
+slab = bpy.data.objects["Slab"]
+v.fracture(slab, mode="impact", material="concrete", min_size=0.12, seed=7)
+v.debris(slab, material="concrete")
+v.smoke(slab, material="concrete_dust", voxel=0.06)
+report = v.bake()
+```
+
+The call marks the mesh and sets a convex hull with zero added margin. An
+existing active body's mass is preserved, including Blender's default 1 kg.
+For preset density, start with a mesh without a rigid body. Apply modifiers
+and use a visible standalone mesh without animation, locks or joints.
+
+`mode` selects **when** to cut. The default `"precut"` uses `count` and
+builds the fixed bonds described above. Render detail and relief apply to precut
+meshes. Stone uses concrete’s fracture work and chip profile. In impact mode the collision sets
+the number of sites. Set `min_size` in metres (default 0.05). A piece must
+have volume at least `min_size ** 3`, so thin edges can be smaller.
+The material supplies nominal stress and fracture work. Lower `strength`
+to reduce both thresholds. Later impacts can split a child again. A single
+bake can also contain separate pre-cut structures.
+
+The strongest solved contact pair sets the crater center. Its impulse,
+energy and the material set the failure threshold and cut radius. A shallow
+hit can chip the surface. A deeper one can open a hole. Connected material
+outside the crater stays together. Very energetic hits can consume the
+whole body. The rim is faceted and the model does not grow hairline cracks.
+The remnant uses mesh collision decomposition. Excavated pieces use convex
+hulls, which can bridge small cavities. The solver reserves up to 65,536
+additional body slots, including retired shards.
+
+Declare debris and smoke on the original mesh to include later generations.
+Omit either declaration to skip that effect. Save the project before baking
+and keep its generated debris and volume files beside it.
+
+Save the baked file. Authored rigid motion uses the native cache. New meshes
+have native visibility and transform keys and play without the extension.
+Inspect `physika_parent`, `physika_birth` (frame) and `physika_mass` (kg)
+on a shard. `v.clear()` removes generated shards and restores the source.
+The impact declaration remains for the next bake.
 
 ## Agent API
 
@@ -69,15 +141,16 @@ uses that name, the new record gets a suffix such as `.001`. An explicit kind an
 give a different name. `v.remove("smoke", "Wall")` deletes one declaration. Clear keeps declarations.
 At bake each event contributes once per matching record, including when both endpoints are targets.
 Use a fractured source or the rigid meshes joined by breakable Fixed constraints.
-Bake checks every target against the exported bonds before starting the solver. Compound children need
+Bake checks each target against impact sources and exported bonds before starting the solver. Compound children need
 a declaration on the bonded root. The stored `profile` contains the preset’s physical values.
 Debris length is a half-length, width and thickness are relative to it, and launch scales event speed.
 Smoke area is optical cross section per break, fall is settling speed at 1 g, and life is the density decay time.
 
 `v.inspect()` reads intent, bake state and named outputs without simulation. Both inspection and bake
 return `outputs` with kind, record name and Blender object name. Debris records can share playback objects.
-Bake also reports counts in `modules`, timings and warnings. This release has no resumable takes or
-peak memory telemetry. Expect `resumable=false`, `take=null` and a null bake `peak_bytes`.
+Bake also reports counts in `modules`, timings and warnings. The Blender bake returns
+`resumable=false`, `take=null` and the engine’s `peak_bytes` when available.
+Use [standalone Python](../docs/standalone.md#read-and-resume) to resume a checkpoint.
 A failed bake publishes no partial result.
 
 Catch `v.Error` and inspect `exc.report` for `ok`, `code`, `module`, `message`, `fix`, and optional
@@ -90,6 +163,8 @@ Use `v.help("debris")` or `physika help debris --json` for the schema.
 `v.debris(wall, material="wood", amount=2)`
 
 Use a fractured source or rigid roots joined by enabled breakable Fixed constraints with a dynamic endpoint. Use the root for compound bodies.
+
+Each chip has a persistent ID in the take. Blender plays the chips from per-material PC2 mesh caches.
 
 Presets include concrete, wood, glass. First target’s fracture material, otherwise concrete.
 
@@ -108,6 +183,8 @@ Presets include concrete, wood, glass. First target’s fracture material, other
 `v.smoke(wall, material="glass_dust", voxel=0.05)`
 
 Use a fractured source or rigid roots joined by enabled breakable Fixed constraints with a dynamic endpoint. Use the root for compound bodies.
+
+CPU dust emits at breaks and impacts. Each record produces a density grid for OpenVDB playback.
 
 Presets include concrete_dust, wood_dust, glass_dust. concrete_dust. Voxel width is the first target’s longest dimension divided by 20, clamped to the voxel range.
 
@@ -131,13 +208,20 @@ New fractures remember their material. Wood produces splinters and glass produce
 Concrete and untagged fragments, including hand-built brickwork, produce crushed aggregate.
 
 Chips inherit motion, tumble under scene gravity and bounce off rigid collision shapes.
-Each rigid substep sweeps a point against moving shapes. Increase substeps for fast rotation.
+After each rigid tick, debris sweeps each point along the recorded substeps. Increase substeps for fast rotation.
 Chip edges can overlap surfaces.
 Chips do not push bodies or each other. Settled chips on static surfaces stay put.
-Geometry Nodes instances and their whole-frame samples live inside the blend and render
-without Physika. Clear or rebake replaces them. Reduce amount for long or dense breaks.
-The engine streams samples to disk. Blender budgets 704 MiB
-for installing debris, excluding the existing scene, evaluation and undo.
+Blender streams native Mesh Cache files into Geometry Nodes instances. Each chip keeps
+the same instance as it moves and settles. Blender interpolates position and rotation
+between frames for motion blur. Playback and rendering work without Physika.
+
+Keep the `physika_debris_*/` folder beside the output .blend. Each material has one
+PC2 file using 24 bytes per emitted chip per frame from that material’s first emission
+to the end, including slots for future and resting chips. For example, one million
+chips over 200 frames use 4.8 GB. Allow space for both the temporary engine output and
+the PC2 files during baking. The engine supports up to 4,194,304 moving chips at once.
+Clear and rebake leave published caches on disk so older saves and backups still play.
+Use Remap Relative on Save As and archive referenced folders with the project.
 
 ### Volume playback
 
@@ -210,7 +294,7 @@ Use a fresh profile because the POSIX test changes executable permissions. From 
 
 ```sh
 export BLENDER_USER_RESOURCES="$(mktemp -d)"
-"$BLENDER" --command extension install-file -r user_default -e "$PWD/dist/physika-0.1.0.zip"
+"$BLENDER" --command extension install-file -r user_default -e "$PWD/dist/physika-0.2.0.zip"
 "$BLENDER" -b --python-exit-code 1 --python blender/test_headless.py
 ```
 

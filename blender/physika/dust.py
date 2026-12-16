@@ -9,7 +9,6 @@ import bpy
 import numpy as np
 
 COLORS = {"CONCRETE": (.68, .61, .52), "WOOD": (.55, .32, .14), "GLASS": (.78, .85, .87)}
-TILE = np.dtype([("origin", "<i4", 3), ("values", "<f4", (8, 8, 8))])
 
 
 def write_frame(vdb, path, grid):
@@ -36,28 +35,21 @@ def write_frame(vdb, path, grid):
 
 def sequence(source, folders, frames, settings):
     import openvdb as vdb
-    with source.open("rb") as stream:
-        for index in range(1, frames + 1):
-            for folder, row in zip(folders, settings):
-                voxel = row["voxel"]
-                count = stream.read(8)
-                if len(count) != 8:
-                    raise ValueError("Missing dust frame")
-                size = int.from_bytes(count, "little")
-                if size > (source.stat().st_size - stream.tell()) // TILE.itemsize:
-                    raise ValueError("Truncated dust tiles")
-                if size > 131072:
-                    raise ValueError("Dust frame exceeds tile limit")
-                grid = vdb.FloatGrid()
-                grid.name = "density"
-                grid.gridClass = vdb.GridClass.FOG_VOLUME
-                grid.transform = vdb.createLinearTransform(voxelSize=voxel)
-                for start in range(0, size, 1024):
-                    for origin, values in np.fromfile(stream, TILE, min(1024, size - start)):
-                        grid.copyFromArray(values, ijk=tuple(map(int, origin)), tolerance=1e-6)
-                write_frame(vdb, folder / f"dust_{index:07}.vdb", grid)
-        if stream.read(1):
-            raise ValueError("Extra dust frames")
+    for k in range(frames):
+        for i, (folder, row) in enumerate(zip(folders, settings, strict=True)):
+            name = f"dust.{i}"
+            size = source.index(k)["grids"][name]["count"]
+            if not 0 <= size <= 131072:
+                raise ValueError("Dust frame exceeds tile limit")
+            keys = np.frombuffer(source.field(k, name, "keys"), "<i4").reshape(size, 3)
+            tiles = np.frombuffer(source.field(k, name, "density"), "<f4").reshape(size, 8, 8, 8)
+            grid = vdb.FloatGrid()
+            grid.name = "density"
+            grid.gridClass = vdb.GridClass.FOG_VOLUME
+            grid.transform = vdb.createLinearTransform(voxelSize=row["voxel"])
+            for origin, values in zip(keys, tiles):
+                grid.copyFromArray(values.T.copy(), ijk=tuple(map(int, origin)), tolerance=1e-6)
+            write_frame(vdb, folder / f"dust_{k+1:07}.vdb", grid)
 
 
 def shader(material, preset):
@@ -153,7 +145,7 @@ def install(settings, path, scene, first, last, destination=None):
             parent = (destination or source).parent
             for _ in settings:
                 folders.append(Path(tempfile.mkdtemp(prefix="physika_dust_", dir=parent)))
-            sequence(path / "tiles", folders, last - first + 1, settings)
+            sequence(path, folders, last - first + 1, settings)
         for folder, row in zip(folders, settings):
             data = bpy.data.volumes.new("Physika Dust")
             obj = bpy.data.objects.new("Physika Dust " + row["name"], data)

@@ -27,7 +27,7 @@ void Solver::State::update_locks(size_t i) {
   // DOFs use that same frame, whereas a swing limit turns with the body.
   if (mask >> 3) {
     auto *motion = body.GetMotionProperties();
-    auto mass = dynamic_mass(body.GetShape(), bodies[i].mass, bodies[i].name);
+    auto mass = dynamic_mass(body.GetShape(), bodies[i].mass, bodies[i].id);
     auto allowed = EAllowedDOFs(int(EAllowedDOFs::All) & ~(mask & 0x38));
     set_mass(motion, mass, body.IsDynamic() ? allowed : EAllowedDOFs::All);
     // Project the angular velocity inherited from MoveKinematic on release.
@@ -43,10 +43,9 @@ void Solver::State::update_locks(size_t i) {
   sys.AddConstraint(axis_locks[i]);
 }
 
-void Solver::State::add_constraints(std::vector<Joint> &joints,
-                                    const std::unordered_map<std::string, size_t> &by_name) {
-  auto build = [&](const Joint &c, float dt) {
-    return make_constraint(c, by_name.at(c.a), by_name.at(c.b), dt);
+void Solver::State::add_constraints(std::vector<LinkSetup> &joints) {
+  auto build = [&](const LinkSetup &c, float dt) {
+    return make_constraint(c, c.a, c.b, dt);
   };
   Settings current = settings;
   float dt = current.step_seconds();
@@ -75,7 +74,7 @@ void Solver::State::add_constraints(std::vector<Joint> &joints,
   }
 }
 
-ConstraintRec Solver::State::make_constraint(Joint c, size_t first, size_t second, float dt) {
+ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t second, float dt) {
   if (c.type == "MOTOR" && c.enabled && dt > 0)
     for (auto &motor : c.motors)
       require(!motor.enabled || std::isfinite(motor.impulse / dt), "invalid motor force or torque");

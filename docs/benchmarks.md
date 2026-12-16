@@ -1,6 +1,6 @@
 # Blender rigid-body benchmarks
 
-Across eight scenes with completed full bakes on both sides, Physika was **2.4× to 14.9× faster** than Blender’s built-in rigid body bake. The range excludes the extrapolated million-domino comparison and the stopped Galton run.
+Across eight scenes with completed full bakes on both sides, Physika was **2.4× to 21.9× faster** than Blender’s built-in rigid body bake. The range excludes the extrapolated million-domino comparison and the stopped Galton run.
 
 These benchmarks are separate from the filmed bakes. Times cover the bake operator, including Physika’s scene export, simulation and installation of the Blender point cache. They exclude opening the file, saving it, reading back poses and rendering.
 
@@ -10,8 +10,8 @@ All times are seconds. Each cache starts at frame 1. The last two settings are s
 
 | Scene | Frames at fps | Steps / iterations | Physika trials | Physika median | Blender trials | Blender time | Speedup |
 |---|---:|---:|---|---:|---|---:|---:|
-| Avalanche | 168 at 24 | 3 / 6 | 335.220, 327.373, 327.604 | 327.604 | 3212.750 | 3212.750 | 9.81× |
-| Domino field | 80 at 24 | 12 / 10 | 200.410, 198.030, 196.803 | 198.030 | 2943.862 | 2943.862 | 14.87× |
+| Avalanche | 168 at 24 | 3 / 6 | 307.820, 310.144, 312.677 | 310.144 | 3212.750 | 3212.750 | 10.36× |
+| Domino field | 80 at 24 | 12 / 10 | 131.812, 134.299, 137.657 | 134.299 | 2943.862 | 2943.862 | 21.92× |
 | Supermarket | 192 at 48 | 6 / 24 | 12.321, 10.928, 10.862 | 10.928 | 65.793, 65.381, 65.251 | 65.381 | 5.98× |
 | Strengthened tower | 144 at 24 | 10 / 15 | 103.514, 116.417, 106.121 | 106.121 | 442.494, 449.924, 451.401 | 449.924 | 4.24× |
 | Bowling | 577 at 96 | 4 / 10 | 61.750, 61.524, 61.700 | 61.700 | 347.048, 347.834, 345.182 | 347.048 | 5.62× |
@@ -19,14 +19,17 @@ All times are seconds. Each cache starts at frame 1. The last two settings are s
 | Glass vase, rigid only | 768 at 480 | 4 / 12 | 20.876, 20.833, 21.030 | 20.876 | 251.692, 249.953, 250.595 | 250.595 | 12.00× |
 | Earthquake | 144 at 24 | 10 / 30 | 12.495, 12.493, 12.381 | 12.493 | 29.433, 29.346, 29.511 | 29.433 | 2.36× |
 | Galton board | 673 at 96 | 4 / 8 | 148.138, 150.682, 149.538 | 149.538 | stopped | — | — |
-| Million dominoes, full | 150 at 48 | 6 / 10 | 3445.745, 3504.069, 3706.770 | 3504.069 | — | ~14,402 (est.) | ~4.1× (est.) |
+| Million dominoes, full (0.2.0 exporter) | 150 at 48 | 6 / 10 | 867.512, 901.207, 901.866 | 901.207 | — | ~14,402 (est.) | ~16.0× (est.) |
+| Million dominoes, full (0.1.0 baseline) | 150 at 48 | 6 / 10 | 3445.745, 3504.069, 3706.770 | 3504.069 | — | ~14,402 (est.) | ~4.1× (est.) |
 | Million dominoes, Blender sample | 150 at 48 | 6 / 10 | — | — | 151.420, 151.879, 151.513 | 151.513 | — |
 
 ## Test conditions
 
-We timed a pre-release build of Physika 0.1.0, the Linux x64 extension, in Blender 5.2.1 LTS (`9e2066aef7ef`) on a Linux x86-64 machine with an AMD EPYC 9B14 CPU. Each Blender process, with Physika’s engine as its child, was pinned to 16 logical CPUs, and Blender ran with `-t 16`. The engine started its default number of worker threads, sized from the machine’s full CPU count rather than the 16 it was pinned to. We timed Blender’s bakes separately and reused them across Physika builds. Other jobs ran on the machine at the same time, so the timings include some shared load and different CPU assignments. Counts give Physika first and Blender second.
+We used Blender 5.2.1 LTS (`9e2066aef7ef`) on a shared Linux AMD EPYC 9B14 host. We retimed the avalanche, domino field and million dominoes with the 0.2.0 export changes and the same Linux x64 engine as the original 0.1.0 benchmarks. The engine in these tests sized its worker pool from the whole host. Current builds account for CPU affinity and Linux cgroup quotas.
 
-Each trial started a new background Blender process with an unbaked file. We report the median of three calls per solver, except when the first Blender Bake All took over ten minutes. In that case we kept the one run. Speedup is Blender seconds divided by Physika seconds before rounding. The solvers can produce different motion at identical settings. These scene-specific checks measure selected outcomes, not general physical accuracy.
+We passed `-t 16` to Blender. The original completed runs used 16 logical CPUs each. For the new timings, we pinned Blender and its engine to CPUs 286–299 (14 logical CPUs), except for the first million-domino trial on CPUs 270–285 (16 logical CPUs). We timed Blender’s bakes separately and reused them across Physika builds. Other jobs ran on the machine at the same time, so the timings include some shared load and different CPU assignments. Counts give Physika first and Blender second.
+
+Each trial started with an unbaked scene in background Blender. For the new million-domino trials we reused loaded scenes, clearing the cache and returning to frame 1 outside the timer. We report the median of three calls per solver, except when the first Blender Bake All took over ten minutes. In that case we kept the one run. Speedup is Blender seconds divided by Physika seconds before rounding. The solvers can produce different motion at identical settings. These scene-specific checks measure selected outcomes, not general physical accuracy.
 
 ## Avalanche
 
@@ -88,11 +91,13 @@ With the filmed glass dust settings on all 682 bodies and a 0.035 m voxel width,
 
 [Build, bake and render this scene](../examples/million-dominoes/).
 
-The [logo shot](../examples/dominoes-logo/) uses the same layout. The first full bake took **57 min 26 s** (3,445.745 s). Export took 2,569.684 s (42 min 50 s), the engine 834.728 s and cache installation 39.838 s. The remaining time was operator overhead. Trials two and three ran concurrently on separate CPU sets. The median full bake was **58 min 24 s** (3,504.069 s).
+The full bake of 994,098 dominoes took **15 min 1 s** (901.207 s median). In the median trial, export took 35.656 s, simulation 843.201 s and cache installation 20.826 s. The remaining 1.524 s was operator overhead. The [logo shot](../examples/dominoes-logo/) uses the same layout.
 
-Each tile measures 60 × 30 × 11 mm and weighs 14 g. The full layout has 994,098 tiles, including 13,619 tilted starters across 23 rings. We expanded the subset generator to all lanes, using the same 70 × 40 m floor, 26 mm pitch and 0.48 radian starting tilt. In all three runs, all **994,098** tiles were more than 45° from upright at frames 129 and 150.
+Before the export changes, the median was **58 min 24 s** (3,504.069 s). Both medians come from three full bakes on the same host with different CPU sets. The last two baseline trials ran concurrently on separate cores. All three new exports matched the original engine input byte for byte.
 
-**Blender estimate only.** A 45° sector of the central branching pattern plus about 1% of the lanes in each outer annulus preserves complete chains. All 10,458 subset tiles ended past 45° in each Blender run. Multiplying the median by the tile-count ratio gives 151.513139 × 994,098 / 10,458 = **14,402 s (about 4 hours)**. Full-scene memory pressure, fixed costs, boundary contacts and collision detection can change the cost per tile. Dividing that estimate by Physika’s time gives **about 4.2× for the first run** and **4.1× for the median**. We did not time a full Blender bake.
+Each tile measures 60 × 30 × 11 mm and weighs 14 g. The full layout has 994,098 tiles, including 13,619 tilted starters across 23 rings. We expanded the subset generator to all lanes, using the same 70 × 40 m floor, 26 mm pitch and 0.48 radian starting tilt. In all three original 0.1.0 runs, all **994,098** tiles were more than 45° from upright at frames 129 and 150.
+
+**Blender estimate only.** A 45° sector of the central branching pattern plus about 1% of the lanes in each outer annulus preserves complete chains. All 10,458 subset tiles ended past 45° in each Blender run. Multiplying the median by the tile-count ratio gives 151.513139 × 994,098 / 10,458 = **14,402 s (about 4 hours)**. Full-scene memory pressure, fixed costs, boundary contacts and collision detection can change the cost per tile. The estimated Blender time is **about 16×** the new Physika median. We did not time a full Blender bake.
 
 ## Galton board
 
@@ -117,4 +122,4 @@ blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- avalanc
 blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- avalanche blender --output trial1
 ```
 
-For the timings above we pinned each run to 16 logical CPUs and passed `-t 16` to Blender.
+For timing, use the CPU assignments and Blender thread setting under [Test conditions](#test-conditions).

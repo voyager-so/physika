@@ -60,12 +60,18 @@ def settings_for(obj, system, slot):
     return getattr(obj.particle_systems[system].settings, f"force_field_{slot}")
 
 
-def field_sample(graph, descriptor, ids, weights, host_fields, key, states):
+KINDS = "NONE FORCE WIND VORTEX MAGNET HARMONIC CHARGE LENNARDJ TURBULENCE DRAG GUIDE TEXTURE FLUID_FLOW".split()
+SHAPES = "POINT LINE PLANE POINTS PARTICLE_POINT PARTICLE_LINE PARTICLE_PLANE SURFACE CURVE EDGES CURVE_EDGES".split()
+FALLOFF = ("SPHERE", "TUBE", "CONE")
+EMPTY_FIELD = (0,) * 9 + ((0, 0, 0),) * 4 + ((0, 0, 0, 0),) + (0,) * 7
+
+
+def field_sample(graph, descriptor, writer, weights, host_fields, key, states):
     source, surface, system, slot = descriptor
     obj = source.evaluated_get(graph)
     field = settings_for(obj, system, slot)
     kind = field.type
-    owner = str(ids.get(source, '-')) if not system and kind != 'NONE' else '-'
+    owner = writer.piece(source) if not system and kind != 'NONE' and source in writer.entries else 0
     collection = weights.collection
     if (obj.name not in graph.view_layer_eval.objects or kind in {'NONE', 'BOID'} or not field.apply_to_location
             or system and not any(m.type == 'PARTICLE_SYSTEM' and m.show_viewport and
@@ -73,7 +79,7 @@ def field_sample(graph, descriptor, ids, weights, host_fields, key, states):
             or collection and obj.name not in collection.all_objects
             or kind == 'TEXTURE' and not field.texture
             or kind == 'FLUID_FLOW' and not field.source_object):
-        return owner + ' NONE'
+        return (owner, *EMPTY_FIELD[1:])
     name = {'GUIDE': 'curve_guide', 'MAGNET': 'magnetic', 'LENNARDJ': 'lennardjones', 'FLUID_FLOW': 'smokeflow'}
     weight = weights.all * getattr(weights, name.get(kind, kind.lower()))
     matrix = obj.matrix_world
@@ -85,7 +91,7 @@ def field_sample(graph, descriptor, ids, weights, host_fields, key, states):
         elif obj.type == 'CURVE':
             shape = 'CURVE'
     if weight <= 0:
-        return owner + ' NONE'
+        return (owner, *EMPTY_FIELD[1:])
     if kind == 'TEXTURE':
         host_fields[key[0]][key[1]] = (source, system, slot, None)
     elif kind == 'FLUID_FLOW':
@@ -112,7 +118,7 @@ def field_sample(graph, descriptor, ids, weights, host_fields, key, states):
         finally:
             geometry.to_mesh_clear()
     if not vectors and (system or shape in {'POINTS', 'EDGES', 'CURVE_EDGES'}):
-        return owner + ' NONE'
+        return (owner, *EMPTY_FIELD[1:])
     global_coords = field.use_2d_force if kind == 'TEXTURE' else field.use_global_coords
     values = (graph.scene_eval.render.fps, weight, field.strength,
               field.harmonic_damping, field.flow, field.size,
@@ -121,18 +127,20 @@ def field_sample(graph, descriptor, ids, weights, host_fields, key, states):
               field.distance_max if field.use_max_distance else -1, field.falloff_power,
               field.radial_min if field.use_radial_min else 0,
               field.radial_max if field.use_radial_max else -1, field.radial_falloff)
-    row = (f"{owner} {kind} {shape} {field.falloff_type} {side} "
-           f"{int(field.use_gravity_falloff)} {int(global_coords)} {fmt(values)}")
-    if kind == 'TURBULENCE':
-        row += ' ' + ' '.join(map(str, PERMUTATION))
+    payload = bytes(PERMUTATION) if kind == 'TURBULENCE' else b""
     if vectors:
-        row += f" {len(vectors)} " + ' '.join(map(fmt, vectors))
-    if kind == 'TEXTURE':
-        if field.use_2d_force and not field.use_object_coords:
-            row += ' project'
-    elif field.noise > 0:
-        row += f' noise {field.noise!r} {field.seed}'
-    return row
+        payload += np.asarray(vectors, dtype="<f4").tobytes()
+    key_bytes = bytes.fromhex(writer.asset(payload)) if payload else bytes(16)
+    project = kind == 'TEXTURE' and field.use_2d_force and not field.use_object_coords
+    noise = field.noise if kind != 'TEXTURE' else 0
+    # The solver adds the transition tick. Blender seeded noise with the
+    # absolute destination frame, including for negative cache starts.
+    destination = key[0]
+    seed = (field.seed + abs(destination) - (destination - writer.first)) & 0xffffffff
+    return (owner, KINDS.index(kind), SHAPES.index(shape), FALLOFF.index(field.falloff_type), side,
+            field.use_gravity_falloff, global_coords, project, seed if noise > 0 else 0,
+            values[6:9], values[9:12], values[12:15], values[15:18],
+            tuple(np.frombuffer(key_bytes, "<u4")), *values[:6], noise)
 
 
 def texture_sampler(obj, field):
@@ -231,7 +239,8 @@ def fluid_sampler(domain, frame, use_density, base_mesh):
 class HostSampler:
     """Keep evaluated textures on the destination frame after copying fluid grids."""
 
-    def __init__(self, scene, sources):
+    def __init__(self, scene, sources, first):
+        self.first = first
         self.sources = sources
         self.layer = bpy.context.view_layer.name
         self.actions = []
@@ -270,7 +279,8 @@ class HostSampler:
         self.frame = frame
 
     def reply(self, line):
-        _, frame, index, coords = line.split(maxsplit=3)
+        _, tick, index, coords = line.split(maxsplit=3)
+        frame = self.first + int(tick)
         if self.frame != int(frame):
             self.prepare(int(frame))
         values = iter(map(float, coords.split()))

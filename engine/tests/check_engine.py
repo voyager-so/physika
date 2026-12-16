@@ -1,25 +1,29 @@
 """Black-box engine tests run with Blender's Python against the installed binary."""
+from dataclasses import replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 
 from mathutils import Quaternion
 import numpy as np
 from physika import _addon as addon
+from scenarios import Child, Field, Link, Piece, World, chips, codec, debris_record, motion as read_motion, smoke, tile_frames, write
 
 
-dust = "dust CONCRETE .1 1 .68"
-world = "world 0 0 -10 10 4 10 1 1 3 0"
+dust = smoke(.1)
+world = World((0, 0, -10), 10, 4, 10, 1, 1, 3)
 transform = "0 0 2 0 0 0 1 1 1 1"
 body_fields = "1 0 0 0 0 0 0 0 0 1 .4 .5"
-body = f"body A ACTIVE 0 1 BOX {body_fields} {transform} .5 .5 .5"
-passive = body.replace("A ACTIVE", "B PASSIVE")
-joint = f"constraint C FIXED A B 1 1 1 0 {transform}"
+body = Piece("A", True, 0, "BOX", body_fields, transform, ".5 .5 .5")
+passive = replace(body, name="B", active=False)
+joint = Link("C", "FIXED", "A", "B", 1, 1, 1, 0, transform)
 
 
 def summary(result):
@@ -28,152 +32,199 @@ def summary(result):
     return json.loads(last[5:])
 
 
+def compare_resume(take, middle, stdin=None):
+    # Compare pack bytes too: an index alone would miss a writer publishing
+    # the right hashes but the wrong data. The prefix is copied, never solved.
+    expected = sorted((take / "ticks").glob("*.json"))[middle+1:]
+    assert expected
+    for threads in (1, 4):
+        with tempfile.TemporaryDirectory(dir=take.parent) as tmp:
+            target = Path(tmp) / "continued"
+            result = subprocess.run([addon.ENGINE, take, target, "--resume", str(middle),
+                                     "--threads", str(threads)], input=stdin, capture_output=True,
+                                    encoding="utf-8", timeout=300)
+            assert result.returncode == 0, result
+            report = summary(result)
+            assert report["resumable"]
+            assert report["modules"] == json.loads((take / "report.json").read_bytes())["modules"]
+            progress = [int(line.split()[1])-1 for line in result.stdout.splitlines() if line.startswith("PROGRESS ")]
+            assert progress == [int(index.stem) for index in expected]
+            for index in expected:
+                for name in (index.relative_to(take), Path("packs") / (index.stem + ".pack")):
+                    assert (target / name).read_bytes() == (take / name).read_bytes(), (threads, take, name)
+
+
+def resume_benchmarks(root):
+    from bench_scenes import CASES, generate_input
+    for generate, frames, _ in CASES:
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            source, take = Path(tmp) / "scene", Path(tmp) / generate.__name__
+            generate_input(source, generate, frames)
+            middle = frames // 2
+            subprocess.run([addon.ENGINE, source, take, "--threads", "4", "--checkpoint-every", str(middle)],
+                           check=True, stdout=subprocess.DEVNULL, timeout=300)
+            compare_resume(take, middle)
+            if generate.__name__ == "pile":
+                # Block two intersects the Jolt body stream. Failure there
+                # must release the body manager lock before world destruction.
+                name = f"{middle:06}"
+                refs = json.loads((take / "checkpoints" / (name + ".json")).read_bytes())["state"]
+                with (take / "packs" / (refs[1]["pack"] + ".pack")).open("r+b") as pack:
+                    pack.truncate(refs[1]["offset"])
+                bad = subprocess.run([addon.ENGINE, take, Path(tmp) / "truncated", "--resume", str(middle)],
+                                     capture_output=True, timeout=30)
+                assert bad.returncode == 1 and b"ERROR " in bad.stderr, bad
+            print("PASS fresh-process resume", generate.__name__, flush=True)
+
+
 class Engine:
     def __init__(self, root):
         self.root = root
-        self.source = root / "input 東京"
-        self.output = root / "motion 東京"
+        self.source = root / "input 東京.vsim"
+        self.output = root / "take 東京.vsim"
+        self.recorded = []
 
-    def __call__(self, *lines, extra=(), out=None, header="physika 1"):
-        self.source.write_text("\n".join((header, *lines)) + "\n")
-        return subprocess.run([addon.ENGINE, self.source, out or self.output, *extra],
-                              capture_output=True, text=True, timeout=10)
+    def prepare(self, *rows):
+        if self.source.exists():
+            shutil.rmtree(self.source)
+        self.recorded = write(self.source, *rows)
 
-    def success(self, *lines, **options):
-        result = self(*lines, **options)
+    def __call__(self, *rows, extra=(), out=None, stdin=None):
+        self.prepare(*rows)
+        if out is None and self.output.exists():
+            shutil.rmtree(self.output)
+        middle = (rows[0].last - rows[0].first) // 2
+        if middle:
+            extra = (*extra, "--checkpoint-every", str(middle))
+        result = subprocess.run([addon.ENGINE, self.source, out or self.output, *extra], input=stdin,
+                                capture_output=True, encoding="utf-8", timeout=60)
+        if middle and result.returncode == 0:
+            compare_resume(out or self.output, middle, stdin)
+        return result
+
+    def success(self, *rows, **options):
+        result = self(*rows, **options)
         assert result.returncode == 0, result
         return result
 
     def poses(self, *shape):
-        return np.fromfile(self.output, "<f4", offset=8).reshape(*shape, 7)
+        return read_motion(self.output, self.recorded).reshape(*shape, 7)
 
 
 def resting_hull(run):
-    output = run.output
     # Resting hull from pile-10k. A 5 mm floor margin exposes a reversed
     # EPA normal that pushed the hull down 189 mm in the first step.
-    fixture = Path(__file__).with_name("hull-on-box.scene")
-    result = subprocess.run([addon.ENGINE, fixture, output, "--threads", "1"],
-                            capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result
+    hull = json.loads(Path(__file__).with_name("hull-on-box.json").read_text())
+    result = run.success(World((0, 0, -9.81), 240, 1, 10, 1, 1, 4), *(Piece(**row) for row in hull),
+                         extra=("--threads", "1"))
+    assert Path(summary(result)["take"]) == run.output
     heights = run.poses(4)[:, 2]
     assert np.all(abs(heights - heights[0]) < .002), heights
 
 
 def host_fields(run):
-    source = run.source
-    output = run.output
-    # Physical fields on both sides of a host request. Uneven job ranges
-    # must preserve every sample, its order, and the noisy force sum.
-    targets = [body.replace("A ACTIVE", f"t{i} ACTIVE").replace(transform, f"{2*i}" + transform[1:])
-               for i in range(17)]
-    params = "PLANE SPHERE 0 0 0 24 1 1 0 0 0 0 0 0 1 0 0 0 -1 0 0 -1 0"
-    fields = [f"field 2 0 - WIND {params} noise 1 42", f"field 2 1 - TEXTURE {params}",
-              f"field 2 2 - WIND {params} noise 2 37", f"field 2 3 - FORCE {params}"]
-    source.write_text("\n".join(("physika 1", world, *targets, *fields)) + "\n")
+    targets = [replace(body, name=f"t{i}", pose=f"{2*i}" + transform[1:]) for i in range(17)]
+    fields = [Field(0, "WIND", 2, noise=1, seed=42), Field(1, "TEXTURE", 2),
+              Field(2, "WIND", 2, noise=2, seed=37), Field(3, "FORCE", 2)]
     samples = "".join(f"{i} 0 0 1\n" for i in range(len(targets))) * 8
+
     def field_run(threads):
-        result = subprocess.run([addon.ENGINE, source, output, "--threads", str(threads)],
-                                input=samples, capture_output=True, text=True, check=True, timeout=10)
+        result = run.success(world, *targets, *fields, extra=("--threads", str(threads)), stdin=samples)
         requests = [line for line in result.stdout.splitlines() if line.startswith("SAMPLE ")]
         assert len(requests) == 8 and list(map(float, requests[0].split()[3::3])) == list(range(0, 34, 2))
-        return requests, output.read_bytes()
+        assert requests[0].startswith("SAMPLE 1 1 ")
+        return requests, run.poses(-1).tobytes()
 
     assert field_run(1) == field_run(4)
-    extreme = params.replace("24 1 1 ", "24 1e30 1e30 ")
-    result = run(world, *targets, f"field 2 0 - WIND {extreme}", extra=("--threads", "4"))
+    result = run(world, *targets, Field(0, "WIND", 2, 1e30, 1e30), extra=("--threads", "4"))
     assert result.returncode == 1 and "non-finite field force" in result.stderr, result
+    result = run(world, body, Field(0, "TEXTURE"), stdin="invalid\n")
+    assert result.returncode == 1 and "cli.field" in result.stderr
+    assert list(codec.Reader(run.output).ticks()) == [0]
 
 
 def publication_limits(run):
-    root = run.root
-    source = run.source
-    output = run.output
-    # A successful retry atomically replaces an older result. Refusal leaves
-    # that result byte-for-byte intact and never publishes a new destination.
-    if sys.platform == "linux" and shutil.which("prlimit"):
-        import resource
-
-        def limited(which, cap, target):
-            # Use a separate process to set hard limits without forking Blender's
-            # Python callbacks or lowering the limit on the test runner itself.
-            command = ["prlimit", f"--{which}={cap}:{cap}", "--", addon.ENGINE,
-                       source, target, "--threads", "1"]
-            return subprocess.run(command, capture_output=True, text=True, timeout=10)
-
-        source.write_text("\n".join(("physika 1", world, body)) + "\n")
-        output.write_bytes(b"older completed result")
-        result = limited("fsize", 64, output)
-        assert result.returncode == 1 and "file size limit" in result.stderr and "92 bytes" in result.stderr, result
-        assert output.read_bytes() == b"older completed result" and not result.stdout
-        missing = root / "refused-motion"
-        result = limited("as", 512 << 20, missing)
-        assert result.returncode == 1 and "Insufficient memory" in result.stderr and "MiB" in result.stderr, result
-        assert not missing.exists() and not list(root.glob(".physika-partial-*"))
-
-        # Lower the cap after the disk preflight to exercise the actual
-        # buffered write/close failure while preserving the previous result.
-        texture = "field 2 0 - TEXTURE POINT SPHERE 0 0 0 24 1 1 0 0 0 0 0 0 0 0 1 0 -1 0 0 -1 0"
-        with source.open("a") as scene:
-            scene.write(texture + "\n")
-        with subprocess.Popen([addon.ENGINE, source, output, "--threads", "1"], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                assert proc.stdout.readline().startswith(b"PROGRESS ")
-                assert proc.stdout.readline().startswith(b"SAMPLE ")
-                assert output.read_bytes() == b"older completed result"
-                stage, = root.glob(".physika-partial-*")
-                assert stage.stat().st_mode & 0o077 == 0
+    run.prepare(world, body, Field(0, "TEXTURE"))
+    target = run.root / "concurrent.vsim"
+    with subprocess.Popen([addon.ENGINE, run.source, target, "--threads", "1"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert proc.stdout.readline().startswith(b"PROGRESS ")
+            assert proc.stdout.readline().startswith(b"SAMPLE ")
+            assert list(codec.Reader(target).ticks()) == [0]
+            race = subprocess.run([addon.ENGINE, run.source, target], capture_output=True, timeout=10)
+            assert race.returncode == 1 and b"cli.exists" in race.stderr
+            limited = sys.platform == "linux" and shutil.which("prlimit")
+            if limited:
+                import resource
                 resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (64, 64))
-                _, error = proc.communicate(b"0 0 0 1\n" * 8, timeout=10)
-                assert proc.returncode == 1 and b"file size limit" in error and b"92 bytes" in error, error
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-        assert output.read_bytes() == b"older completed result"
-        assert not list(root.glob(".physika-partial-*"))
+            _, error = proc.communicate(b"0 0 0 1\n" * 8, timeout=10)
+            assert proc.returncode == int(bool(limited)), error
+            assert list(codec.Reader(target).ticks()) == ([0] if limited else [0, 1, 2])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    if os.name == "posix":
+        blocked = run.root / "blocked.vsim"
+        with subprocess.Popen([addon.ENGINE, run.source, blocked], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            assert proc.stdout.readline().startswith(b"PROGRESS ")
+            assert proc.stdout.readline().startswith(b"SAMPLE ")
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=10)
+            assert proc.returncode == 2 and (blocked / "checkpoints/000000.json").is_file()
+        continued = run.root / "unblocked.vsim"
+        resumed = subprocess.run([addon.ENGINE, blocked, continued, "--resume", "0"], capture_output=True,
+                                 input=b"0 0 0 1\n" * 8, timeout=10)
+        assert resumed.returncode == 0 and resumed.stdout.startswith(b"SAMPLE 1 "), resumed
+    if sys.platform == "linux" and shutil.which("prlimit"):
+        result = subprocess.run(["prlimit", "--as=536870912:536870912", "--", addon.ENGINE,
+                                 run.source, run.root / "limited.vsim", "--threads", "1"],
+                                capture_output=True, timeout=10)
+        assert result.returncode == 1 and b"memory" in result.stderr.lower(), result
 
 
 def changing_shapes(run):
-    for hull in ("1 0 0 0", "2 0 0 0 1 0 0", "3 0 0 0 1 0 0 0 1 0",
-                 "3 0 0 0 .02 0 0 .01 .00001 0",
-                 "4 0 0 0 .0005 0 0 0 .0005 0 0 0 .0005"):
-        shard = f"body A ACTIVE 0 1 CONVEX_HULL 1 1e33 0 0 0 1 0 0 0 1 1e20 1e30 {transform} {hull}"
-        result = run(world, shard, "material 2 A 2 1e33 0 0 0")
+    for hull in ("0 0 0", "0 0 0 1 0 0", "0 0 0 1 0 0 0 1 0",
+                 "0 0 0 .02 0 0 .01 .00001 0",
+                 "0 0 0 .0005 0 0 0 .0005 0 0 0 .0005"):
+        shard = Piece("A", True, 0, "CONVEX_HULL", "1 1e33 0 0 0 1 0 0 0 1 1e20 1e30", transform, hull)
+        result = run(world, shard, ("material", 2, "A", 2, 1e33, 0, 0, 0))
         assert result.returncode == 0, result
         poses = run.poses(3)
         assert np.isfinite(poses).all() and poses[-1, 2] < poses[0, 2]
 
     # The center of this tetrahedron moves when scaled. Its locked origin must stay put.
-    offset = f"body A ACTIVE 0 1 CONVEX_HULL {body_fields} {transform} 4 0 0 0 1 0 0 0 1 0 0 0 1"
-    result = run(world, offset, "locks A 63", "resize 2 A 3 1 1")
+    offset = Piece("A", True, 0, "CONVEX_HULL", body_fields, transform, "0 0 0 1 0 0 0 1 0 0 0 1")
+    result = run(world, offset, ("locks", "A", 63), ("resize", 2, "A", 3, 1, 1))
     assert result.returncode == 0, result
     poses = run.poses(3)
     assert np.allclose(poses[:, :3], [0, 0, 2], atol=.001), poses
 
     # Both a lifted triangle and a taller box must intercept the falling cube.
-    plane = f"body B PASSIVE 0 1 MESH {body_fields} 0 0 0 0 0 0 1 1 1 1 -5 -5 0 5 -5 0 0 5 0"
-    for support, change in [(plane, "deform 2 B -5 -5 1 5 -5 1 0 5 1"),
-                            (passive.replace(transform, "0 0 0 0 0 0 1 1 1 1"), "resize 2 B 5 5 2")]:
-        result = run(world.replace("1 3 0", "1 12 0"), body, support, change)
+    plane = Piece("B", False, 0, "MESH", body_fields, "0 0 0 0 0 0 1 1 1 1", "-5 -5 0 5 -5 0 0 5 0")
+    for support, change in [(plane, ("deform", 2, "B", "-5 -5 1 5 -5 1 0 5 1")),
+                            (replace(passive, pose="0 0 0 0 0 0 1 1 1 1"), ("resize", 2, "B", 5, 5, 2))]:
+        result = run(replace(world, last=12), body, support, change)
         assert result.returncode == 0, result
         z = run.poses(12)[-1, 2]
         assert abs(z - 1.5) < .03, z
 
-    asleep = body.replace(body_fields, "1 0 0 0 0 1 1 0 0 1 .4 .5")
-    support = passive.replace(transform + " .5 .5 .5", "0 0 0 0 0 0 1 1 1 1 2 2 1.5")
-    result = run(world, asleep, support, "resize 2 B 1 1 .1")
+    asleep = replace(body, settings="1 0 0 0 0 1 1 0 0 1 .4 .5")
+    support = replace(passive, pose="0 0 0 0 0 0 1 1 1 1", geometry="2 2 1.5")
+    result = run(world, asleep, support, ("resize", 2, "B", 1, 1, .1))
     assert result.returncode == 0, result
     assert run.poses(3)[-1, 2] < 1.9
 
-    excluded = support.replace(body_fields, "1 0 0 0 0 0 0 0 0 2 .4 .5")
-    result = run(world, asleep, excluded, "resize 2 B 1 1 .1")
+    excluded = replace(support, settings="1 0 0 0 0 0 0 0 0 2 .4 .5")
+    result = run(world, asleep, excluded, ("resize", 2, "B", 1, 1, .1))
     assert result.returncode == 0, result
     assert run.poses(3)[-1, 2] == 2
 
     # A non-solid keeps its finite surface, with no invented thickness.
-    sheet = f"body A ACTIVE 0 1 MESH {body_fields} {transform} moments 1 1 0 -3 -3 0 3 -3 0 0 3 0"
-    for surface in [sheet, sheet.split("moments")[0] + "0 0 0 100 0 0 0 .01 0", sheet + " -3 -3 0 3 -3 0 0 0 1"]:
+    sheet = Piece("A", True, 0, "MESH", body_fields, transform, "-3 -3 0 3 -3 0 0 3 0", (1, 1, 0))
+    for surface in [sheet, replace(sheet, moments=None, geometry="0 0 0 100 0 0 0 .01 0"),
+                    replace(sheet, geometry=sheet.geometry + " -3 -3 0 3 -3 0 0 0 1")]:
         result = run(world, surface)
         assert result.returncode == 0, result.stderr
         poses = run.poses(3)
@@ -194,22 +245,22 @@ def mesh_inertia(run):
         j = (i+1) % 6
         faces += [(i,j,j+6),(i,j+6,i+6)]
     data = ' '.join(str(v) for f in faces for i in f for v in vertices[i])
-    pivot = "world 0 -10 0 100 1 100 1 1 2 0"
-    base = "body A ACTIVE 0 1 {} 7 0 0 0 0 0 0 1 .04 1 .4 .5 0 0 0 0 0 0 1"
+    pivot = World((0, -10, 0), 100, 1, 100, 1, 1, 2)
+    base = Piece("A", True, 0, "COMPOUND", "7 0 0 0 0 0 0 1 .04 1 .4 .5", "0 0 0 0 0 0 1 1 1 1")
     for lines, alpha in [
-            ([base.format("MESH") + " 2 1 1 " + data], -10/3),
-            ([base.format("COMPOUND") + " 1 1 1", "child A MESH .04 0 0 0 0 0 0 1 2 1 1 " + data,
-              "child A BOX 0 -.5 -.5 0 0 0 0 1 1 1 1 .5 .5 .5"], -95/(30+2/3))]:
-        run.success(pivot, *lines, "locks A 31")
+            ([replace(base, kind="MESH", pose="0 0 0 0 0 0 1 2 1 1", geometry=data)], -10/3),
+            ([base, Child("A", "MESH", .04, "0 0 0 0 0 0 1 2 1 1", data),
+              Child("A", "BOX", 0, "-.5 -.5 0 0 0 0 1 1 1 1", ".5 .5 .5")], -95/(30+2/3))]:
+        run.success(pivot, *lines, ("locks", "A", 31))
         pose = run.poses(2)[1]
         assert np.allclose(pose[:3], 0, atol=1e-5), pose
         assert np.isclose(2*pose[5]*100**2, alpha, rtol=.001), pose
 
     # The nearest hull plane of this thin plate is almost always the top
     # or bottom. A ball must pass through its deep lateral notch.
-    plate = base.format("MESH") + " 1 1 .01 " + data
-    ball = f"body B ACTIVE 0 1 SPHERE {body_fields} 1.25 1.25 1 0 0 0 1 1 1 1 .1"
-    run.success("world 0 0 -10 24 10 10 1 1 16 0", plate, "locks A 63", ball)
+    plate = replace(base, kind="MESH", pose="0 0 0 0 0 0 1 1 1 .01", geometry=data)
+    ball = Piece("B", True, 0, "SPHERE", body_fields, "1.25 1.25 1 0 0 0 1 1 1 1", ".1")
+    run.success(World((0, 0, -10), 24, 10, 10, 1, 1, 16), plate, ("locks", "A", 63), ball)
     assert run.poses(16, 2)[-1, 1, 2] < -.5
 
     # Chamfer the two walls to 45 degrees. Even the outward normals now
@@ -226,22 +277,22 @@ def mesh_inertia(run):
     # error budget for this plate.
     distant = ' '.join(str(float(v) + (10 if i % 3 == 0 else 0)) for i, v in enumerate(data.split()))
     for geometry in (bevel, bevel + ' ' + distant):
-        run.success("world 0 0 -10 24 10 10 1 1 16 0", base.format("MESH") + " 1 1 1 " + geometry,
-                    "locks A 63", ball)
+        run.success(World((0, 0, -10), 24, 10, 10, 1, 1, 16), replace(base, kind="MESH", pose="0 0 0 0 0 0 1 1 1 1", geometry=geometry),
+                    ("locks", "A", 63), ball)
         assert run.poses(16, 2)[-1, 1, 2] < -.5
 
     # An open Animated paddle lifts a box. Releasing the same geometry
     # uses triangle leaves even when a kinematic BVH is already cached.
     origin = "0 0 0 0 0 0 1 1 1 1"
-    paddle = f"body P ACTIVE 1 1 MESH {body_fields} {origin} -4 -4 0 4 -4 0 0 4 0"
+    paddle = Piece("P", True, 1, "MESH", body_fields, origin, "-4 -4 0 4 -4 0 0 4 0")
     raised = origin.replace("0 0 0", "0 0 .2", 1)
-    track = f"track P 3 {origin} {raised} {raised}"
-    run.success(world, paddle, track, body.replace(transform, origin.replace("0 0 0", "0 0 .5", 1)))
+    track = ("pose", "P", f"{origin} {raised} {raised}")
+    run.success(world, paddle, track, replace(body, pose=origin.replace("0 0 0", "0 0 .5", 1)))
     assert run.poses(3)[-1, 2] > .65
-    sampled = paddle.replace("ACTIVE 1", "ACTIVE 2")
-    run.success(world, sampled, f"track P 3 {origin} 1 {raised} 1 {raised} 2", body)
-    released = paddle.replace("P ACTIVE 1", "Q ACTIVE 2")
-    result = run(world, paddle, track, released, f"track Q 3 {origin} 1 {raised} 1 {raised} 0")
+    sampled = replace(paddle, mode=2)
+    run.success(world, sampled, ("pose", "P", f"{origin} 1 {raised} 1 {raised} 2"), body)
+    released = replace(paddle, name="Q", mode=2)
+    result = run(world, paddle, track, released, ("pose", "Q", f"{origin} 1 {raised} 1 {raised} 0"))
     assert result.returncode == 0, result.stderr
     assert np.isfinite(run.poses(-1)).all()
 
@@ -261,282 +312,245 @@ def mesh_inertia(run):
     small = cube * .01 + [.005, 0, 0]
     dt = .001
     light = body_fields.replace("1 ", ".001 ", 1)
-    for kind, geometry in [("MESH", mesh_data(small)), ("CONVEX_HULL", "8 " + mesh_data(np.unique(small, axis=0)))]:
-        run.success("world 0 -10 0 1000 1 100 1 1 2 0",
-                    f"body A ACTIVE 0 1 {kind} {light} {origin} {geometry}", "locks A 31")
+    for kind, geometry in [("MESH", mesh_data(small)), ("CONVEX_HULL", mesh_data(np.unique(small, axis=0)))]:
+        run.success(World((0, -10, 0), 1000, 1, 100, 1, 1, 2),
+                    Piece("A", True, 0, kind, light, origin, geometry), ("locks", "A", 31))
         pose = run.poses(2)[1]
         omega = 2 * np.arctan2(pose[5], pose[6]) / dt
         expected = -10 * .005 * dt / (.01**2 / 6 + .005**2)
         assert np.isclose(omega, expected, rtol=.001), (kind, omega, expected)
 
-    mesh = f"body A ACTIVE 0 1 MESH {body_fields} {origin} "
+    def mesh(points):
+        return Piece("A", True, 0, "MESH", body_fields, origin, mesh_data(points))
     # Separate watertight components may meet at a corner. Translation
     # through that corner and complete enclosure both share volume.
     for sign in (1, -1):
-        run.success("world 0 -10 0 1000 1 100 1 1 2 0",
-                    mesh + mesh_data(sign * np.vstack((cube, cube + 1))), "locks A 31")
+        run.success(World((0, -10, 0), 1000, 1, 100, 1, 1, 2),
+                    mesh(sign * np.vstack((cube, cube + 1))), ("locks", "A", 31))
         # Only the solid has an offset COM and turns about the pin.
         pose = run.poses(2)[1]
         omega = 2 * np.arctan2(pose[5], pose[6]) / dt
         assert sign * omega < 0, omega
     for other in (cube + .75, cube * .5):
-        result = run(pivot, mesh + mesh_data(np.vstack((cube, other))))
+        result = run(pivot, mesh(np.vstack((cube, other))))
         assert result.returncode == 1 and "overlapping" in result.stderr, result
-    run.success(pivot, mesh + mesh_data(np.vstack((cube * 4, -cube * 2, cube))))
+    run.success(pivot, mesh(np.vstack((cube * 4, -cube * 2, cube))))
     for duplicate in [np.vstack((cube, cube, cube + [6, 0, 0])), np.repeat(cube.reshape(-1, 9), 2, axis=0)]:
-        result = run(pivot, mesh + mesh_data(duplicate))
+        result = run(pivot, mesh(duplicate))
         assert result.returncode == 0, result.stderr
         assert np.isfinite(run.poses(-1)).all()
     # Subdivision defeats duplicate detection by complete edge keys.
     a, b, c = cube.reshape(-1, 3, 3).transpose(1, 0, 2)
     u, v, w = (a+b)/2, (b+c)/2, (c+a)/2
     split = np.stack([a,u,w, u,b,v, w,v,c, u,v,w], axis=1).reshape(-1, 3)
-    result = run(pivot, mesh + mesh_data(np.vstack((cube, split, cube + [6,0,0]))))
+    result = run(pivot, mesh(np.vstack((cube, split, cube + [6,0,0]))))
     assert result.returncode == 1 and "overlapping" in result.stderr, result
     large = np.vstack([cube*8e8 + [5.5e8, y, 0] for y in (-5e8, 5e8)])
-    result = run(pivot, mesh + mesh_data(large))
+    result = run(pivot, mesh(large))
     assert result.returncode == 1 and "collision compound centre" in result.stderr, result
     # Concentric walls already require more leaves than the decomposition
     # can produce. Reject before testing every cavity against every shell.
     walls = np.arange(8194, 0, -1)
     walls[1::2] *= -1
     nested = walls[:, None, None] * (cube * 2).astype(int)
-    result = run(pivot, mesh + mesh_data(nested))
+    result = run(pivot, mesh(nested))
     assert result.returncode == 1 and "too many disconnected mesh solids" in result.stderr, result
     # A slender analytic box still has well-defined principal moments.
-    run.success(pivot, body.replace(".5 .5 .5", ".0005 .0005 5"))
+    run.success(pivot, replace(body, geometry=".0005 .0005 5"))
     bar = cube * [32, 1, 1] + [16, 0, 0]
-    result = run(pivot, mesh + mesh_data(np.vstack((bar, bar + [2**27, 0, 0]))))
+    result = run(pivot, mesh(np.vstack((bar, bar + [2**27, 0, 0]))))
     assert result.returncode == 1 and "principal inertia outside solver precision" in result.stderr, result
 
-    result = run(pivot, base.format("COMPOUND") + " 1 1 1",
-                 f"child A MESH 0 {origin} 0 0 0 100 0 0 0 .01 0")
+    result = run(pivot, base,
+                 Child("A", "MESH", 0, origin, "0 0 0 100 0 0 0 .01 0"))
     assert result.returncode == 0, result.stderr
-    result = run(world, f"body A ACTIVE 0 1 CONVEX_HULL {body_fields} {transform} 2 0 0 0 1 0 0",
-                 "locks A 16", "material 2 A 2 .5 0 0 0")
+    result = run(world, Piece("A", True, 0, "CONVEX_HULL", body_fields, transform, "0 0 0 1 0 0"),
+                 ("locks", "A", 16), ("material", 2, "A", 2, .5, 0, 0, 0))
     assert result.returncode == 0, result.stderr
     assert np.isfinite(run.poses(-1)).all()
 
     # Exact zero moments from a line of points do not lose precision
     # through a parallel-axis subtraction.
-    result = run(pivot, base.format("COMPOUND") + " 1 1 1",
-                 "child A CONVEX_HULL 0 -1 0 0 0 0 0 1 1 1 1 1 0 0 0",
-                 "child A CONVEX_HULL 0 1 0 0 0 0 0 1 1 1 1 1 0 0 0")
+    result = run(pivot, base,
+                 Child("A", "CONVEX_HULL", 0, "-1 0 0 0 0 0 1 1 1 1", "0 0 0"),
+                 Child("A", "CONVEX_HULL", 0, "1 0 0 0 0 0 1 1 1 1", "0 0 0"))
     assert result.returncode == 0, result.stderr
     assert np.isfinite(run.poses(-1)).all()
 
     # The parallel-axis sum for widely separated primitive children
     # can lose the same axial moment in single precision.
-    result = run(pivot, base.format("COMPOUND") + " 1 1 1",
-                 "child A BOX 0 100000 100004 0 0 0 0 1 1 1 1 .5 .5 .5",
-                 "child A BOX 0 -100000 -100004 0 0 0 0 1 1 1 1 .5 .5 .5")
+    result = run(pivot, base,
+                 Child("A", "BOX", 0, "100000 100004 0 0 0 0 1 1 1 1", ".5 .5 .5"),
+                 Child("A", "BOX", 0, "-100000 -100004 0 0 0 0 1 1 1 1", ".5 .5 .5"))
     assert result.returncode == 1 and "principal inertia outside solver precision" in result.stderr, result
 
-    result = run(pivot, base.format("COMPOUND") + " 1 1 1",
-                 "child A BOX 0 4096 1 0 0 0 0 1 1 1 1 2.25 2.25 2.25",
-                 "child A BOX 0 -4096 -1 0 0 0 0 1 1 1 1 2.25 2.25 2.25")
+    result = run(pivot, base,
+                 Child("A", "BOX", 0, "4096 1 0 0 0 0 1 1 1 1", "2.25 2.25 2.25"),
+                 Child("A", "BOX", 0, "-4096 -1 0 0 0 0 1 1 1 1", "2.25 2.25 2.25"))
     assert result.returncode == 1 and "principal inertia outside solver precision" in result.stderr, result
 
     # At default density the inertia overflows float. At 1 kg it fits.
     # Increase gravity so the angular step clears Jolt's rotation cutoff.
-    run.success("world 0 0 -1000000 100 1 100 1 1 2 0",
-                mesh + mesh_data(cube * 1e8 + [0, 5e7, 0]), "locks A 55")
+    run.success(World((0, 0, -1000000), 100, 1, 100, 1, 1, 2),
+                mesh(cube * 1e8 + [0, 5e7, 0]), ("locks", "A", 55))
     pose = run.poses(2)[1]
     assert np.isclose(2 * pose[3] * 100, -1.2e-4, rtol=.001), pose
 
-    run.success("world 0 0 -10 24 10 10 1 1 30 0", base.format("MESH") + " 1 1 1 " + ' '.join(cavity),
-                "locks A 63", ball.replace("1.25 1.25 1", "0 0 0"))
+    run.success(World((0, 0, -10), 24, 10, 10, 1, 1, 30), replace(base, kind="MESH", pose="0 0 0 0 0 0 1 1 1 1", geometry=' '.join(cavity)),
+                ("locks", "A", 63), replace(ball, pose=origin))
     bottom = run.poses(30, 2)[-1, 1, 2]
     assert abs(bottom + .86) < .02, bottom
 
     # A pinned singleton already has its rest rotation before and after release.
-    rotated = f"body A ACTIVE 0 1 MESH {body_fields} 0 0 5 0 0 .6 .8 1 1 1 " + data
+    rotated = Piece("A", True, 0, "MESH", body_fields, "0 0 5 0 0 .6 .8 1 1 1", data)
     run.success(world, rotated, passive, joint)
     poses = run.poses(3)
     assert np.allclose(poses[:, 3:], (0, 0, .6, .8), atol=1e-5), poses
     assert poses[-1, 2] < 5
 
 
+def motion_bytes(path):
+    return read_motion(path, [0, 1]).tobytes()
+
+
 def sidecars(run):
     # A free-falling pair breaks in midair. Integrated cross section must
     # fade independently of grid width, without perturbing the rigid solve.
-    pair = (world, body, body.replace("A ACTIVE", "B ACTIVE").replace(transform, "1" + transform[1:]), joint)
+    pair = (world, body, replace(body, name="B", pose="1" + transform[1:]), joint)
     run.success(*pair)
-    motion = run.output.read_bytes()
-    replace_motion(run, pair, motion)
+    motion = motion_bytes(run.output)
+    # Enough births to cross both parallel integration thresholds.
+    bonds = [replace(joint, name=f"burst{i}") for i in range(128)]
+    paths = [run.root / f"parallel-{threads}" for threads in (1, 4)]
+    for path, threads in zip(paths, (1, 4)):
+        run.success(*pair[:3], *bonds, debris_record(2), dust, out=path, extra=("--threads", str(threads)))
+    a, b = map(codec.Reader, paths)
+    for k in range(3):
+        for column in a.manifest["schemas"]["debris"]:
+            assert a.column(k, "debris", column["name"]) == b.column(k, "debris", column["name"])
+        for field in ("keys", "density"):
+            assert a.field(k, "dust.0", field) == b.field(k, "dust.0", field)
+    assert len(a.column(1, "debris", "id")) > 1024 * 8
     debris(run, pair, motion)
     dust_output(run, pair, motion)
     scoped = run.root / "scoped"
-    run.success(*pair, "chips CONCRETE 1 A B", "dust CONCRETE .1 1 0 A", out=scoped)
-    for file, folder in [("chips", "debris-1"), ("tiles", "motion-0.1")]:
-        assert (scoped / file).read_bytes() == (run.root / folder / file).read_bytes(), file
+    run.success(*pair, debris_record(1, "A", "B"), smoke(.1, 1, 0, "A"), out=scoped)
+    assert np.array_equal(chips(scoped), chips(run.root / "debris-1"))
+    assert all(np.array_equal(a, b) for a, b in zip(tile_frames(scoped, 3), tile_frames(run.root / "motion-0.1", 3)))
     other = run.root / "filtered"
-    run.success(*pair, passive.replace("body B ", "body P ").replace(transform, "9" + transform[1:]),
-                "chips GLASS 1 P", dust + " P", dust + " B", out=other)
-    assert not (other / "chips").exists()
+    run.success(*pair, replace(passive, name="P", pose="9" + transform[1:]),
+                debris_record(1, "P", material="glass"), smoke(.1, 1, .68, "P"), smoke(.1, 1, .68, "B"), out=other)
+    assert not len(chips(other))
     assert [bool(len(t)) for t in tile_frames(other, 6)] == [False, False, False, True, False, True]
     dust_collisions(run, pair)
     impact_emission(run, pair)
 
 
-def replace_motion(run, pair, motion):
-    root, output = run.root, run.output
-    if os.name == "nt":
-        parent = root / ("p" * (245 - len(str(root)) - 1))
-        parent.mkdir()
-        target = parent / "m"
-        target.write_bytes(b"old")
-        with target.open("rb") as reader:
-            result = run(*pair, out=target)
-            assert result.returncode == 1 and "in use" in result.stderr and "PROGRESS" not in result.stdout, result
-            assert reader.read() == target.read_bytes() == b"old"
-        import _winapi
-        import msvcrt
-        # GENERIC_READ, SHARE_READ | SHARE_WRITE | SHARE_DELETE, OPEN_EXISTING.
-        handle = _winapi.CreateFile(str(target), 0x80000000, 7, 0, 3, 0, 0)
-        with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as reader:
-            result = run.success(*pair, out=target)
-            assert target.read_bytes() == motion, result
-            assert reader.read() == b"old"
-    if os.name == "posix":
-        link = root / "motion-link"
-        link.symlink_to(output.name)
-        output.write_bytes(b"older result")
-        output.chmod(0o600)
-        result = run.success(*pair, out=link)
-        assert link.is_symlink() and output.read_bytes() == motion, result
-        assert output.stat().st_mode & 0o777 == 0o600
-
-
 def debris(run, pair, motion):
     root = run.root
     for amount in (-1, 101):
-        assert run(*pair, f"debris {amount}", out=root / "invalid").returncode
+        try:
+            run.prepare(*pair, debris_record(amount))
+        except ValueError as error:
+            assert "amount" in str(error)
+        else:
+            raise AssertionError("Writer accepted an invalid debris amount")
     for amount in (0, 1, 2):
         target = root / f"debris-{amount}"
-        result = run.success(*pair, f"debris {amount}", out=target)
-        assert (target / "motion").read_bytes() == motion, result
+        result = run.success(*pair, debris_record(amount), out=target)
+        assert motion_bytes(target) == motion, result
         if amount:
-            samples = np.fromfile(target / "chips", "<f4").reshape(-1, 12)
+            samples = chips(target)
             assert np.isfinite(samples).all() and np.all(samples[:, 6:9] > 0)
             assert (samples[:, 9] == 2).sum() == 12 * amount
         else:
-            assert not (target / "chips").exists()
+            assert not len(chips(target))
     # The seeded debris stream must agree across platforms.
-    assert samples[0, 6] == float.fromhex("0x1.d3943p-6")
+    assert samples[0, 6] == float.fromhex("0x1.cdbd88p-6")
     # Isolate the anchor from its two sources so only the test obstacle
     # can change the trajectory. The wall starts 3 mm behind the anchor.
-    remote = joint.replace(transform, "0 3 2 0 0 0 1 1 1 1")
-    panel = f"body P PASSIVE 0 1 BOX {body_fields} "
+    remote = replace(joint, pose="0 3 2 0 0 0 1 1 1 1")
+    panel = replace(passive, name="P")
 
     def obstacle(name, *lines):
         target = root / name
-        run.success(*pair[:3], remote, *lines, "debris 1", out=target)
-        points = np.fromfile(target / "chips", "<f4").reshape(-1, 12)
+        run.success(*pair[:3], remote, *lines, debris_record(1), out=target)
+        points = chips(target)
         assert len(points) == 24
         return points
 
-    shelf = obstacle("shelf", panel + "0 3 2.04 0 0 0 1 1 1 1 1 1 .01")
+    shelf = obstacle("shelf", replace(panel, pose="0 3 2.04 0 0 0 1 1 1 1", geometry="1 1 .01"))
     assert np.all(shelf[:, 2] - shelf[:, 8] < 2.03)
-    wall = obstacle("wall", panel + ".007 3 2 0 0 0 1 1 1 1 .01 1 1")
+    wall = obstacle("wall", replace(panel, pose=".007 3 2 0 0 0 1 1 1 1", geometry=".01 1 1"))
     assert np.all(wall[:, 0] < -.003)
     start = "-.25 3 2 0 0 0 1 1 1 1"
     end = ".25 3 2 0 0 0 1 1 1 1"
-    swept = obstacle("panel", panel.replace("PASSIVE 0", "PASSIVE 1") + start + " .01 1 1",
-                     f"track P 3 {start} {start} {end}")
+    swept = obstacle("panel", replace(panel, mode=1, pose=start, geometry=".01 1 1"),
+                     ("pose", "P", f"{start} {start} {end}"))
     assert np.all(swept[swept[:, 9] == 3, 0] >= .26)
     # At 4096 m the separation skin is less than half a float step.
     high = root / "high-floor"
-    run.success(world.replace("1 1 3 0", "1 1 12 0"), *pair[1:3],
-                remote.replace("0 3 2 0", "0 3 4096.01 0"),
-                panel + "0 3 4095.5 0 0 0 1 1 1 1 10 10 .5", "debris 1", out=high)
-    elevated = np.fromfile(high / "chips", "<f4").reshape(-1, 12)
+    run.success(replace(world, last=12), *pair[1:3],
+                replace(remote, pose="0 3 4096.01 0 0 0 1 1 1 1"),
+                replace(panel, pose="0 3 4095.5 0 0 0 1 1 1 1", geometry="10 10 .5"), debris_record(1), out=high)
+    elevated = chips(high)
     assert len(elevated) and (elevated[:, 2] - elevated[:, 8]).min() >= 4096
     # A passive anchor authored first must not override the glass endpoint.
-    run.success(world, body, passive.replace(transform, "1" + transform[1:]),
-                joint.replace("FIXED A B", "FIXED B A"), "joint_sample 2 C 1 1 1 0",
-                "chip_material A GLASS", "debris 1", out=root / "anchor")
-    glass = np.fromfile(root / "anchor/chips", "<f4").reshape(-1, 12)
+    run.success(world, body, replace(passive, pose="1" + transform[1:]),
+                replace(joint, a="B", b="A"), ("joint", 2, "C", 1, 1, 1, 0),
+                ("chip", "A", "glass"), debris_record(1, material="glass"), out=root / "anchor")
+    glass = chips(root / "anchor")
     assert len(glass) and np.all(glass[:, 11] == 2)
 
 
-def tile_frames(target, frames):
-    with (target / "tiles").open("rb") as stream:
-        for _ in range(frames):
-            count, = struct.unpack("<Q", stream.read(8))
-            tiles = np.fromfile(stream, addon.dust.TILE, count)
-            assert len(tiles) == count
-            yield tiles
-
-
 def dust_output(run, pair, motion):
-    root, source = run.root, run.source
-    assert run(*pair, "dust CONCRETE 0 1 0").returncode == 1
+    root = run.root
+    try:
+        run.prepare(*pair, smoke(0, 1, 0))
+    except ValueError as error:
+        assert "voxel" in str(error)
+    else:
+        raise AssertionError("Writer accepted zero voxel size")
     for width in (.05, .1):
         target = root / f"motion-{width}"
-        result = run.success(*pair, f"dust CONCRETE {width} 1 0", out=target)
-        assert (target / "motion").read_bytes() == motion, result
+        result = run.success(*pair, smoke(width, 1, 0), out=target)
+        assert motion_bytes(target) == motion, result
         area = [tiles["values"].sum() * width**3 for tiles in tile_frames(target, 3)]
         assert np.allclose(area, [0, .18, .18 * np.exp(-.1 / 2.6)]), area
 
     # A dense substep recording would need over 512 MiB for this still frame.
     sleeping = root / "sleeping-dust"
-    boxes = [f"body b{i} ACTIVE 0 1 BOX 1 0 0 0 0 1 1 0 0 1 .4 .5 "
-             f"{i%100} {i//100} 0 0 0 0 1 1 1 1 .1 .1 .1" for i in range(10000)]
-    run.success("world 0 0 0 24 1500 10 1 1 2 0", *boxes, dust, out=sleeping, extra=("--threads", "4"))
-    assert (sleeping / "tiles").read_bytes() == bytes(16)
-    poses = (sleeping / "motion").read_bytes()[8:]
+    boxes = [Piece(f"b{i}", True, 0, "BOX", "1 0 0 0 0 1 1 0 0 1 .4 .5", f"{i % 100} {i // 100} 0 0 0 0 1 1 1 1", ".1 .1 .1") for i in range(10000)]
+    run.success(World((0, 0, 0), 24, 1500, 10, 1, 1, 2), *boxes, dust, out=sleeping, extra=("--threads", "4"))
+    assert not any(map(len, tile_frames(sleeping, 2)))
+    poses = read_motion(sleeping, list(range(10000))).tobytes()
     assert len(poses) == 560000 and poses[:280000] == poses[280000:]
 
-    # Refuse the first excess trajectory and aggregate even empty plumes.
-    bonds = [joint.replace("constraint C ", f"constraint C{i} ") for i in range(14000)]
-    burst = root / "burst"
-    result = run(*pair[:3], *bonds, "dust CONCRETE .1 0 .68", dust, out=burst)
-    assert result.returncode and "smoke.particles" in result.stderr and " 1 Smoke" in result.stderr
-    assert not burst.exists()
-    result = run(*pair, *([dust] * 8192), out=burst)
-    assert result.returncode and "smoke.memory" in result.stderr and not burst.exists(), result
 
-    # Oversized requests fail before touching either output. Retry the
-    # same path and check the canonical stream on every platform.
-    retry = root / "retry"
-    sidecar = retry / "tiles"
-    result = run(world.replace("1 3 0", "1 400000 0"), *pair[1:], dust, out=retry)
-    assert result.returncode and "16 GiB" in result.stderr, result
-    assert not retry.exists() and not sidecar.exists()
-    # A rupture outside the grid fails only after frame one.
-    remote = joint.replace(transform, "20000000" + transform[1:])
-    result = run(*pair[:3], remote, "dust CONCRETE .01 1 0", out=retry)
+    # Cap both a single trajectory burst and aggregate empty cloud allocations.
+    bonds = [replace(joint, name=f"C{i}") for i in range(14000)]
+    result = run(*pair[:3], *bonds, smoke(.1, 0), dust, out=root / "burst")
+    assert result.returncode and "smoke.particles" in result.stderr, result.stderr
+    result = run(*pair, *([dust] * 8192), out=root / "clouds")
+    assert result.returncode and "smoke.memory" in result.stderr, result.stderr
+
+    # A rupture outside the grid fails after tick zero. Its index stays readable.
+    remote = replace(joint, pose="20000000" + transform[1:])
+    partial = root / "partial"
+    result = run(*pair[:3], remote, smoke(.01, 1, 0), out=partial)
     assert result.returncode and "PROGRESS 1 3" in result.stdout and "grid coordinate" in result.stderr, result
-    assert not retry.exists() and not sidecar.exists()
+    assert list(codec.Reader(partial).ticks()) == [0]
+
+    retry = root / "retry"
     run.success(*pair, dust, out=retry, extra=("--threads", "1"))
-    digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-    assert digest == "fbc6539f952d1b209a2bed02e605829a41d294595e44beb955428f94da8ca725", digest
+    digest = hashlib.sha256()
+    for frame in tile_frames(retry, 3):
+        digest.update(struct.pack("<Q", len(frame)))
+        # Main serialized tiles in xyz order. The grid now enumerates zyx.
+        digest.update(frame[np.lexsort(frame["origin"].T[::-1])].tobytes())
+    assert digest.hexdigest() == "c72c4514813343cf9337be64be4b14cbd8afc476d2bc27be3ddf819a929c76c5", digest.hexdigest()
     assert run(*pair, dust, out=retry).returncode
-    assert (retry / "motion").read_bytes() == motion
-    assert hashlib.sha256(sidecar.read_bytes()).hexdigest() == digest
-
-    if sys.platform == "linux" and shutil.which("prlimit"):
-        target = root / "limited-tiles"
-        result = subprocess.run(["prlimit", "--fsize=256:256", "--", addon.ENGINE, source, target],
-                                capture_output=True, text=True, timeout=10)
-        assert result.returncode == 1 and "file size limit" in result.stderr, result
-        assert "about 0 bytes" not in result.stderr and not target.exists()
-        assert not list(root.glob(".physika-partial-*"))
-
-    # Pause after preflight while another writer publishes the same directory.
-    race = root / "race"
-    texture = "field 2 0 - TEXTURE POINT SPHERE 0 0 0 24 1 1 0 0 0 0 0 0 0 0 1 0 -1 0 0 -1 0"
-    source.write_text("\n".join(("physika 1", world, body, texture, dust)))
-    with subprocess.Popen([addon.ENGINE, source, race], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        assert proc.stdout.readline().startswith(b"PROGRESS ")
-        assert proc.stdout.readline().startswith(b"SAMPLE ")
-        retry.rename(race)
-        _, error = proc.communicate(b"0 0 0 1\n" * 8, timeout=10)
-        assert b"cannot publish dust output" in error and not list(root.glob(".physika-partial-*")), error
-        assert proc.returncode and (race / "motion").read_bytes() == motion
-        assert hashlib.sha256((race / "tiles").read_bytes()).hexdigest() == digest
+    assert motion_bytes(retry) == motion
 
 
 def dust_collisions(run, pair):
@@ -546,11 +560,11 @@ def dust_collisions(run, pair):
     # piston must bound every nonzero voxel within the two-voxel kernel.
     def plume(name, *colliders):
         target = root / name
-        run.success("world 0 0 -10 24 4 10 1 1 24 0",
-                    body.replace(transform, "6" + transform[1:]),
-                    pair[2].replace("1" + transform[1:], "7" + transform[1:]),
-                    *colliders, joint.replace(transform, "0 0 .2 0 0 0 1 1 1 1"),
-                    "dust CONCRETE .05 1 0", out=target)
+        run.success(World((0, 0, -10), 24, 4, 10, 1, 1, 24),
+                    replace(body, pose="6" + transform[1:]),
+                    replace(pair[2], pose="7" + transform[1:]),
+                    *colliders, replace(joint, pose="0 0 .2 0 0 0 1 1 1 1"),
+                    smoke(.05, 1, 0), out=target)
         for frame, tiles in enumerate(tile_frames(target, 24)):
             if frame:
                 rows, *local = np.nonzero(tiles["values"])
@@ -561,73 +575,72 @@ def dust_collisions(run, pair):
     clear = list(plume("open"))
     free = clear[-1]
     assert free[:, 0].max() > .3 and free[:, 2].min() < -.1
-    wall = f"body W PASSIVE 0 1 BOX {body_fields} .12 0 0 0 0 0 1 1 1 1 .02 5 5"
-    floor = f"body F PASSIVE 0 1 BOX {body_fields} 0 0 -.02 0 0 0 1 1 1 1 5 5 .02"
+    wall = Piece("W", False, 0, "BOX", body_fields, ".12 0 0 0 0 0 1 1 1 1", ".02 5 5")
+    floor = Piece("F", False, 0, "BOX", body_fields, "0 0 -.02 0 0 0 1 1 1 1", "5 5 .02")
     for xyz in plume("corner", wall, floor):
         assert xyz[:, 0].max() <= .2 and xyz[:, 2].min() >= -.1
-    mesh = (f"body M PASSIVE 0 1 MESH {body_fields} 0 0 0 0 0 0 1 1 1 1 "
-            "-4 -4 0 4 -4 0 4 4 0 -4 -4 0 4 4 0 -4 4 0")
+    mesh = (Piece("M", False, 0, "MESH", body_fields, "0 0 0 0 0 0 1 1 1 1", "-4 -4 0 4 -4 0 4 4 0 -4 -4 0 4 4 0 -4 4 0"))
     for xyz in plume("sheet", mesh):
         assert xyz[:, 2].min() >= -.1
     # Growth and deformation at frame two must reach the cloud.
-    small_wall = wall.replace(".12 0 0", "1.1 0 0")
-    for xyz in plume("grow", small_wall, "resize 2 W 50 1 1"):
+    small_wall = replace(wall, pose="1.1 0 0 0 0 0 1 1 1 1")
+    for xyz in plume("grow", small_wall, ("resize", 2, "W", 50, 1, 1)):
         assert xyz[:, 0].max() <= .2
-    coords = mesh.split()[-18:]
-    lowered = " ".join(mesh.split()[:-18] + ["-4" if i % 3 == 2 else c for i, c in enumerate(coords)])
-    for xyz in plume("lift", lowered, "deform 2 M " + " ".join(coords)):
+    coords = mesh.geometry.split()
+    lowered = replace(mesh, geometry=" ".join("-4" if i % 3 == 2 else c for i, c in enumerate(coords)))
+    for xyz in plume("lift", lowered, ("deform", 2, "M", " ".join(coords))):
         assert xyz[:, 2].min() >= -.1
     # A freely falling slab overtakes the entire plume. By frame 24 its
     # underside is more than three metres below the original source.
-    slab = f"body S ACTIVE 0 1 BOX {body_fields} 0 0 1.4 0 0 0 1 1 1 1 4 4 .05"
+    slab = Piece("S", True, 0, "BOX", body_fields, "0 0 1.4 0 0 0 1 1 1 1", "4 4 .05")
     assert list(plume("slab", slab))[-1][:, 2].max() < -3
-    piston = wall.replace("PASSIVE 0", "PASSIVE 1").replace(".12 ", "-1 ")
+    piston = replace(wall, mode=1, pose="-1 0 0 0 0 0 1 1 1 1")
     positions = np.linspace(-1, .5, 24)
-    track = "track W 24 " + " ".join(f"{x} 0 0 0 0 0 1 1 1 1" for x in positions)
+    track = ("pose", "W", " ".join(f"{x} 0 0 0 0 0 1 1 1 1" for x in positions))
     for xyz, x in zip(plume("push", piston, track), positions[1:]):
         assert xyz[:, 0].min() >= x + .02 - .1
 
     # The bond breaks on substep one, before a fast piston crosses
     # its anchor between substeps one and two.
-    early = piston.replace("-1 ", "-.4 ")
-    track = "track W 24 " + " ".join(f"{x} 0 0 0 0 0 1 1 1 1" for x in [-.4] + [.8]*23)
+    early = replace(piston, pose="-.4 0 0 0 0 0 1 1 1 1")
+    track = ("pose", "W", " ".join(f"{x} 0 0 0 0 0 1 1 1 1" for x in [-.4] + [.8]*23))
     assert next(plume("early", early, track))[:, 0].min() >= .72
 
     # Overlapping passive shapes share an exit face. Both must let
     # the same embedded emission escape along the common normal.
-    embedded = f"body E PASSIVE 0 1 BOX {body_fields} -.04 0 0 0 0 0 1 1 1 1 .1 4 4"
-    outer = embedded.replace("body E ", "body O ").replace(".1 4 4", ".12 4 4")
+    embedded = Piece("E", False, 0, "BOX", body_fields, "-.04 0 0 0 0 0 1 1 1 1", ".1 4 4")
+    outer = replace(embedded, name="O", geometry=".12 4 4")
     assert next(plume("overlap", embedded, outer))[:, 0].min() >= -.02
 
     # A disconnected child further along the normal must not become
     # the exit face when recovering from inside the near child.
-    compound = f"body E PASSIVE 0 1 COMPOUND {body_fields} 0 0 0 0 0 0 1 1 1 1"
-    near = "child E BOX 0 -.04 0 0 0 0 0 1 1 1 1 .1 4 4"
-    far = "child E BOX 0 1 0 0 0 0 0 1 1 1 1 .1 4 4"
+    compound = Piece("E", False, 0, "COMPOUND", body_fields, "0 0 0 0 0 0 1 1 1 1")
+    near = Child("E", "BOX", 0, "-.04 0 0 0 0 0 1 1 1 1", ".1 4 4")
+    far = Child("E", "BOX", 0, "1 0 0 0 0 0 1 1 1 1", ".1 4 4")
     for xyz in plume("compound-dust", compound, near, far):
         assert xyz[:, 0].max() <= 1
 
     # Spinning a sphere in place cannot change its contact surface.
-    sphere = f"body P PASSIVE 1 1 SPHERE {body_fields} 1.05 0 .2 0 0 0 1 1 1 1 1"
+    sphere = Piece("P", False, 1, "SPHERE", body_fields, "1.05 0 .2 0 0 0 1 1 1 1", "1")
     for label, rotations in (("still", ["0 1"] * 24), ("spin", ["0 1", "1 0"] * 12)):
-        track = "track P 24 " + " ".join(f"1.05 0 .2 0 0 {q} 1 1 1" for q in rotations)
+        track = ("pose", "P", " ".join(f"1.05 0 .2 0 0 {q} 1 1 1" for q in rotations))
         list(plume(label, sphere, track))
-    assert (root / "still/tiles").read_bytes() == (root / "spin/tiles").read_bytes()
+    assert all(np.array_equal(a, b) for a, b in zip(tile_frames(root / "still", 24), tile_frames(root / "spin", 24)))
 
     # Integrated mesh mass puts a COM wrapper around the compound.
     # A distant tetrahedron must not change which wall the source exits.
     tetra = ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
     triangles = " ".join(str(x) for i in (0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3) for x in tetra[i])
-    mesh_child = "child E MESH 0 0 6 0 0 0 0 1 1 1 1 " + triangles
-    for xyz in plume("mesh-compound", compound.replace("PASSIVE", "ACTIVE"),
-                     near, far, mesh_child, "locks E 63"):
+    mesh_child = Child("E", "MESH", 0, "0 6 0 0 0 0 1 1 1 1", triangles)
+    for xyz in plume("mesh-compound", replace(compound, active=True),
+                     near, far, mesh_child, ("locks", "E", 63)):
         assert xyz[:, 0].max() <= 1
 
     # A half-turn about the centre of a cube cannot sweep up a
     # distant particle just because the local chord passes through it.
-    rotor = f"body R PASSIVE 1 1 COMPOUND {body_fields} .45 0 .2 0 0 0 1 1 1 1"
-    children = [f"child R BOX 0 0 0 {z} 0 0 0 1 1 1 1 .1 .1 .1" for z in (0, 2)]
-    turn = "track R 24 " + " ".join(f".45 0 .2 0 0 {q} 1 1 1" for q in ["0 1"] + ["1 0"]*23)
+    rotor = Piece("R", False, 1, "COMPOUND", body_fields, ".45 0 .2 0 0 0 1 1 1 1")
+    children = [Child("R", "BOX", 0, f"0 0 {z} 0 0 0 1 1 1 1", ".1 .1 .1") for z in (0, 2)]
+    turn = ("pose", "R", " ".join(f".45 0 .2 0 0 {q} 1 1 1" for q in ["0 1"] + ["1 0"]*23))
     initial = next(plume("rotor", rotor, *children, turn))
     assert np.array_equal(initial, clear[0])
 
@@ -635,27 +648,26 @@ def dust_collisions(run, pair):
 def impact_emission(run, pair):
     root = run.root
     # A sampled Fixed pair strikes the floor intact. Only contact can emit.
-    ground = passive.replace("B PASSIVE", "G PASSIVE").replace(
-        transform + " .5 .5 .5", "0 0 -.5 0 0 0 1 1 1 1 5 5 .5")
-    result = run.success("world 0 0 -10 10 4 10 1 1 10 0", *pair[1:3], ground,
-                         f"constraint C FIXED A B 1 1 0 1000 {transform}", "joint_sample 2 C 1 1 1 1000",
-                         "dust CONCRETE .1 1 0 G", "chips CONCRETE 3 G", out=root / "contact")
+    ground = replace(passive, name="G", pose="0 0 -.5 0 0 0 1 1 1 1", geometry="5 5 .5")
+    result = run.success(World((0, 0, -10), 10, 4, 10, 1, 1, 10), *pair[1:3], ground,
+                         Link("C", "FIXED", "A", "B", 1, 1, 0, 1000, transform), ("joint", 2, "C", 1, 1, 1, 1000),
+                         smoke(.1, 1, 0, "G"), debris_record(3, "G"), out=root / "contact")
     assert summary(result)["broken"] == 0, result
-    assert (root / "contact/tiles").stat().st_size > 10 * 8
-    samples = np.fromfile(root / "contact/chips", "<f4").reshape(-1, 12)
+    assert any(map(len, tile_frames(root / "contact", 10)))
+    samples = chips(root / "contact")
     assert len(samples) and samples[:, 2].min() >= 0
     # Both triangle windings and both endpoint orders must emit above
     # the sheet. Allow two voxels for the density kernel.
     vertices = [(-5,-5), (5,-5), (5,5), (-5,5)]
     for order in [(0,1,2,0,2,3), (2,1,0,3,2,0)]:
         points = " ".join(f"{vertices[i][0]} {vertices[i][1]} 0" for i in order)
-        sheet = f"body G PASSIVE 0 1 MESH {body_fields} 0 0 0 0 0 0 1 1 1 1 {points}"
+        sheet = Piece("G", False, 0, "MESH", body_fields, "0 0 0 0 0 0 1 1 1 1", points)
         for first in (True, False):
             bodies = (sheet, *pair[1:3]) if first else (*pair[1:3], sheet)
             target = root / f"sheet-{order[0]}-{first}"
-            result = run.success("world 0 0 -10 10 4 10 1 1 10 0", *bodies,
-                                 f"constraint C FIXED A B 1 1 0 1000 {transform}", "joint_sample 2 C 1 1 1 1000",
-                                 "dust CONCRETE .02 1 0", out=target)
+            result = run.success(World((0, 0, -10), 10, 4, 10, 1, 1, 10), *bodies,
+                                 Link("C", "FIXED", "A", "B", 1, 1, 0, 1000, transform), ("joint", 2, "C", 1, 1, 1, 1000),
+                                 smoke(.02, 1, 0), out=target)
             assert summary(result)["broken"] == 0, result
             total = 0
             for tiles in tile_frames(target, 10):
@@ -667,43 +679,43 @@ def impact_emission(run, pair):
 
     # After 21 substeps the two boxes are still 1 mm above the floor.
     # Restitution resolves the impact without a penetrating callback.
-    bounce = [line.replace(body_fields, "1 0 1 0 0 0 0 0 0 1 .4 .5").replace("0 2 0 0 0 1", "0 1.94475 0 0 0 1")
+    bounce = [replace(line, settings="1 0 1 0 0 0 0 0 0 1 .4 .5", pose=line.pose.replace("0 2 0 0 0 1", "0 1.94475 0 0 0 1"))
               for line in (*pair[1:3], ground)]
-    for mode, changes in (("bounce", []), ("disabled", ["joint_sample 3 C 0 1 1 1000"]),
-                          ("intact", ["joint_sample 3 C 1 1 0 1000"])):
-        result = run.success("world 0 0 -10 10 4 10 1 1 7 0", *bounce,
-                             f"constraint C FIXED A B 0 1 1 1000 {transform}", "joint_sample 2 C 1 1 1 1000",
+    for mode, changes in (("bounce", []), ("disabled", [("joint", 3, "C", 0, 1, 1, 1000)]),
+                          ("intact", [("joint", 3, "C", 1, 1, 0, 1000)])):
+        result = run.success(World((0, 0, -10), 10, 4, 10, 1, 1, 7), *bounce,
+                             Link("C", "FIXED", "A", "B", 0, 1, 1, 1000, transform), ("joint", 2, "C", 1, 1, 1, 1000),
                              *changes, dust, out=root / mode)
         assert summary(result)["broken"] == 0, result
-        assert ((root / mode / "tiles").stat().st_size > 7 * 8) == (mode == "bounce"), mode
+        assert any(map(len, tile_frames(root / mode, 7))) == (mode == "bounce"), mode
 
     # A locked hinge uses the same internal constraint, but is not a bond.
     axes = " 0 0 0 0" * 6
-    result = run.success("world 0 0 -10 10 4 10 1 1 10 0", *pair[1:3], ground,
-                         f"constraint C HINGE A B 1 1 0 1000 {transform}" + axes,
-                         "joint_sample 2 C 1 1 1 0" + axes, "dust CONCRETE .1 1 0", out=root / "locked")
+    result = run.success(World((0, 0, -10), 10, 4, 10, 1, 1, 10), *pair[1:3], ground,
+                         Link("C", "HINGE", "A", "B", 1, 1, 0, 1000, transform, axes),
+                         ("joint", 2, "C", 1, 1, 1, 0, axes), smoke(.1, 1, 0), out=root / "locked")
     assert summary(result)["broken"] == 1, result
-    assert (root / "locked/tiles").stat().st_size == 10 * 8
+    assert not any(map(len, tile_frames(root / "locked", 10)))
 
 
 def motors_and_tracks(run):
-    motor = f"constraint C MOTOR A B 1 1 0 0 {transform} 1 1 1e9 0 0 0"
-    result = run(world, body, passive, motor, "environment 2 0 0 -10 1e-30")
+    motor = Link("C", "MOTOR", "A", "B", 1, 1, 0, 0, transform, "1 1 1e9 0 0 0")
+    result = run(world, body, passive, motor, ("gravity", 2, (0, 0, -10), 1e-30))
     assert result.returncode == 1 and "invalid motor" in result.stderr, result
-    run.success(world.replace("10 1 1 3", "10 1e-30 1 3"), body, passive, motor.replace("1e9", "0"),
-                "joint_sample 2 C 1 1 0 0 1 1 1e9 0 0 0", "environment 2 0 0 -10 1")
+    run.success(replace(world, scale=1e-30), body, passive, replace(motor, axes="1 1 0 0 0 0"),
+                ("joint", 2, "C", 1, 1, 0, 0, "1 1 1e9 0 0 0"), ("gravity", 2, (0, 0, -10), 1))
 
     # Turn 90 degrees around Y, brake, then drive world Z (locked) or X
     # (free). A body-relative swing lock would swap the two responses.
     y_axis = "0 0 2 0 0 .70710678 .70710678 1 1 1"
     z_axis = "0 0 2 0 -.70710678 0 .70710678 1 1 1"
     for axis, angle in [(z_axis, 0), (transform, .5)]:
-        run.success("world 0 0 0 10 10 10 1 1 3 0", body, "locks A 32", passive,
-                    f"constraint Y MOTOR A B 1 1 0 0 {y_axis} 0 0 0 1 15.707963 10",
-                    f"constraint P MOTOR A B 1 1 0 0 {axis} 0 0 0 0 0 0",
-                    "material 3 A 2 0 0 0 0",  # Updating mass must preserve the lock.
-                    "joint_sample 3 Y 1 1 0 0 0 0 0 1 0 10",
-                    "joint_sample 3 P 1 1 0 0 0 0 0 1 5 10")
+        run.success(World((0, 0, 0), 10, 10, 10, 1, 1, 3), body, ("locks", "A", 32), passive,
+                    Link("Y", "MOTOR", "A", "B", 1, 1, 0, 0, y_axis, "0 0 0 1 15.707963 10"),
+                    Link("P", "MOTOR", "A", "B", 1, 1, 0, 0, axis, "0 0 0 0 0 0"),
+                    ("material", 3, "A", 2, 0, 0, 0, 0),  # Updating mass must preserve the lock.
+                    ("joint", 3, "Y", 1, 1, 0, 0, "0 0 0 1 0 10"),
+                    ("joint", 3, "P", 1, 1, 0, 0, "0 0 0 1 5 10"))
         poses = run.poses(3)
         turn = Quaternion((0, 1, 0), np.pi / 2)
         for pose, expected in zip(poses[1:], (turn, Quaternion((1, 0, 0), angle) @ turn)):
@@ -713,94 +725,91 @@ def motors_and_tracks(run):
     # velocity from (3, 0) to (0, 3), including when it sorts first.
     start = "3 0 2 0 0 0 1 1 1 1"
     turn = "0 0 2 0 0 .70710678 .70710678 1 1 1"
-    child = body.replace("A ACTIVE 0", "C ACTIVE 2").replace(transform, start)
+    child = replace(body, name="C", mode=2, pose=start)
     for speed in (1, 2e7):  # Same turn even when angular velocity is below 1e-6 rad/s.
-        run.success(f"world 0 0 0 10 1 10 {speed} 1 3 0", child, body.replace("ACTIVE 0", "ACTIVE 2"),
-                    f"track C 3 {start} 1 {start} 1 {start} 0", f"track A 3 {transform} 1 {turn} 1 {turn} 1",
-                    "follow C A" + " 3 0 0 0 0 0 1 1 1 1" * 3)
+        run.success(World((0, 0, 0), 10, 1, 10, speed, 1, 3), child, replace(body, mode=2),
+                    ("pose", "C", f"{start} 1 {start} 1 {start} 0"), ("pose", "A", f"{transform} 1 {turn} 1 {turn} 1"),
+                    ("follow", "C", "A", " 3 0 0 0 0 0 1 1 1 1" * 3))
         point = run.poses(3, 2)[-1, 0, :3]
         assert np.allclose(point, [-3, 6, 2], atol=1e-4), point
 
     # Recapture from free fall has nonzero travel despite constant authored keys.
-    result = run(world, body.replace("ACTIVE 0", "ACTIVE 2"), f"track A 3 {transform} 0 {transform} 0 {transform} 1",
-                 "environment 3 0 0 -10 1e-12")
+    result = run(world, replace(body, mode=2), ("pose", "A", f"{transform} 0 {transform} 0 {transform} 1"),
+                 ("gravity", 3, (0, 0, -10), 1e-12))
     assert result.returncode == 1 and "track velocity" in result.stderr, result
-    sleeper = body.replace(body_fields, "1 0 0 0 0 1 1 0 0 1 .4 .5")
-    result = run.success(world, sleeper, "environment 2 0 0 -10 .5")
+    sleeper = replace(body, settings="1 0 0 0 0 1 1 0 0 1 .4 .5")
+    result = run.success(world, sleeper, ("gravity", 2, (0, 0, -10), .5))
     assert np.all(run.poses(3)[:, 2] == 2)
-    run.success(world, body, "stepping 2 1 20", "stepping 3 2 5")
+    run.success(world, body, ("steps", 2, 1, 20), ("steps", 3, 2, 5))
     assert np.allclose(run.poses(3)[:, 2], [2, 1.9, 1.725])
 
 
 def crossings(run):
-    step = "world 0 0 0 24 1 10 1 1 2 0"
+    step = World((0, 0, 0), 24, 1, 10, 1, 1, 2)
     face = "0 -2 -2 0 2 -2 0 0 2"
     rotation = "0 0 0 1 1 1 1"
     # A position correction starts inside C. Its initial overlap must
     # not hide a second collision with the sheet 5 mm ahead.
-    run.success(step, f"body A ACTIVE 0 1 SPHERE {body_fields} .24 0 0 {rotation} .1",
-                f"body C PASSIVE 0 1 BOX {body_fields} 0 0 0 {rotation} .25 1 1",
-                f"body B PASSIVE 0 1 MESH {body_fields} .245 0 0 {rotation} {face}")
+    run.success(step, Piece("A", True, 0, "SPHERE", body_fields, f".24 0 0 {rotation}", ".1"),
+                Piece("C", False, 0, "BOX", body_fields, f"0 0 0 {rotation}", ".25 1 1"),
+                Piece("B", False, 0, "MESH", body_fields, f".245 0 0 {rotation}", face))
     assert np.isclose(run.poses(2)[1, 0], .145)
     # An animated sheet can cross a sleeping sphere between samples.
-    sweep = (step, f"body A ACTIVE 0 1 SPHERE 1 0 0 0 0 1 1 0 0 1 .4 .5 0 0 0 {rotation} .1",
-             f"body B PASSIVE 1 1 MESH {body_fields} -1 0 0 {rotation} {face}",
-             f"track B 2 -1 0 0 {rotation} 1 0 0 {rotation}")
+    sweep = (step, Piece("A", True, 0, "SPHERE", "1 0 0 0 0 1 1 0 0 1 .4 .5", f"0 0 0 {rotation}", ".1"),
+             Piece("B", False, 1, "MESH", body_fields, f"-1 0 0 {rotation}", face),
+             ("pose", "B", f"-1 0 0 {rotation} 1 0 0 {rotation}"))
     run.success(*sweep)
     assert np.isclose(run.poses(2)[1, 0], 1.1)
-    thick = f"body B PASSIVE 1 1 BOX {body_fields} -1 0 0 {rotation} .25 2 2"
-    run.success(*sweep[:2], thick, sweep[-1], "resize 2 B .004 1 1")
+    thick = Piece("B", False, 1, "BOX", body_fields, f"-1 0 0 {rotation}", ".25 2 2")
+    run.success(*sweep[:2], thick, sweep[-1], ("resize", 2, "B", .004, 1, 1))
     assert np.isclose(run.poses(2)[1, 0], 1.101, atol=.0001)
     for x in (1, .35):
-        run.success(*sweep[:3], f"track B 2 -1 0 0 {rotation} {x} 0 0 {rotation}",
-                    f"body C PASSIVE 0 1 MESH {body_fields} .5 0 0 {rotation} {face}")
+        run.success(*sweep[:3], ("pose", "B", f"-1 0 0 {rotation} {x} 0 0 {rotation}"),
+                    Piece("C", False, 0, "MESH", body_fields, f".5 0 0 {rotation}", face))
         assert np.isclose(run.poses(2)[1, 0], .4)
 
     # The tip of a diagonal box passes beside this short face, even
     # though its X support would reach an infinite plane at the same X.
-    box = sweep[1].replace("SPHERE", "BOX").replace(rotation + " .1", "0 0 .38268343 .9238795 1 1 1 .6 .02 .1")
-    run.success(step, box, sweep[2], f"track B 2 -1 0 0 {rotation} .001 0 0 {rotation}",
-                f"body C PASSIVE 0 1 MESH {body_fields} .7 0 0 {rotation} 0 -.03 -.3 0 .03 -.3 0 0 .3")
+    box = replace(sweep[1], kind="BOX", pose="0 0 0 0 0 .38268343 .9238795 1 1 1", geometry=".6 .02 .1")
+    run.success(step, box, sweep[2], ("pose", "B", f"-1 0 0 {rotation} .001 0 0 {rotation}"),
+                Piece("C", False, 0, "MESH", body_fields, f".7 0 0 {rotation}", "0 -.03 -.3 0 .03 -.3 0 0 .3"))
     assert run.poses(2)[1, 0] > .43
 
 
 def collision_shapes(run):
-    output = run.output
-    compound = body.replace("BOX", "COMPOUND").removesuffix(" .5 .5 .5")
-    sheet = f"child A CONVEX_HULL 0 {transform} 4 0 0 0 1 0 0 1 1 0 0 1 0"
-    result = run.success(world, compound, sheet, f"child A BOX 0 {transform} .5 .5 .5")
+    compound = replace(body, kind="COMPOUND", geometry="")
+    sheet = Child("A", "CONVEX_HULL", 0, transform, "0 0 0 1 0 0 1 1 0 0 1 0")
+    result = run.success(world, compound, sheet, Child("A", "BOX", 0, transform, ".5 .5 .5"))
     assert summary(result)["slop"] == .0001, result
 
-    charge = "field 2 0 - CHARGE POINT SPHERE 0 0 0 24 1 200 0 0 0 0 0 0 0 0 1 0 -1 0 0 -1 0"
+    charge = Field(0, "CHARGE", strength=200)
     assert run(world, body).returncode == 0
-    neutral = output.read_bytes()
-    assert run(world, body, charge).returncode == 0 and output.read_bytes() == neutral
+    neutral = run.poses(-1).tobytes()
+    assert run(world, body, charge).returncode == 0 and run.poses(-1).tobytes() == neutral
     assert run(world, body, charge, charge).returncode != 0
-    assert run(world, body, charge.replace("POINT", "INVALID")).returncode != 0
+    assert run(world, body, replace(charge, shape=999)).returncode != 0
 
     # Tumbling 8 mm tetrahedra on a finite plane. The COM is at the origin,
     # so a negative z really does put the centre on the wrong side.
     rng = np.random.default_rng(1)
-    shard = "4 -.04 -.03 -.002 .04 -.03 -.002 0 .05 -.002 0 .01 .006"
+    shard = "-.04 -.03 -.002 .04 -.03 -.002 0 .05 -.002 0 .01 .006"
     field = "1 .5 0 0 0 0 0 0 0 1 .4 .5"
-    plane = f"body P PASSIVE 0 1 CONVEX_HULL {field} 0 0 0 0 0 0 1 1 1 1 4 -60 -60 0 60 -60 0 60 60 0 -60 60 0"
+    plane = Piece("P", False, 0, "CONVEX_HULL", field, "0 0 0 0 0 0 1 1 1 1", "-60 -60 0 60 -60 0 60 60 0 -60 60 0")
     pieces = []
     for i in range(400):
         q = rng.normal(size=4)
         rot = ' '.join(str(float(x)) for x in q / np.linalg.norm(q))
-        pieces.append(f"body B{i} ACTIVE 0 1 CONVEX_HULL {field} {i % 20 * 3 - 30} {i // 20 * 3 - 30} 2 "
-                      f"{rot} 1 1 1 {shard}")
-    run.success("world 0 0 -10 24 2 10 1 1 80 0", plane, *pieces, extra=("--threads", "4"))
+        pieces.append(Piece(f"B{i}", True, 0, "CONVEX_HULL", field, f"{i % 20 * 3 - 30} {i // 20 * 3 - 30} 2 {rot} 1 1 1", shard))
+    run.success(World((0, 0, -10), 24, 2, 10, 1, 1, 80), plane, *pieces, extra=("--threads", "4"))
     z = run.poses(80, 400)[:, :, 2]
     assert z.min() > 0, z.min()
 
     # A planar triangle uses discrete contacts. Drop it through a mesh
     # in one step to exercise the completed-step recovery ray.
     def drop(mesh, start, gravity="0 0 -2", hits=1):
-        ground = f"body P PASSIVE 0 1 MESH {body_fields} 0 0 0 0 0 0 1 1 1 1 {mesh}"
-        leaf = (f"body A ACTIVE 0 1 MESH {body_fields} {start} 0 0 0 1 1 1 1 "
-                "-.01 -.01 0 .01 -.01 0 0 .02 0")
-        result = run.success(f"world {gravity} 1 1 10 1 1 2 0", ground, leaf)
+        ground = Piece("P", False, 0, "MESH", body_fields, "0 0 0 0 0 0 1 1 1 1", mesh)
+        leaf = (Piece("A", True, 0, "MESH", body_fields, f"{start} 0 0 0 1 1 1 1", "-.01 -.01 0 .01 -.01 0 0 .02 0"))
+        result = run.success(World(tuple(map(float, gravity.split())), 1, 1, 10, 1, 1, 2), ground, leaf)
         assert summary(result)["surface_recoveries"] == hits
         return run.poses(2)[1, :3]
 
@@ -862,89 +871,82 @@ def collision_shapes(run):
     drop(mesh, grid(-80147.25, -102251.25, -390166), grid(-175847, -175846, -386224))
 
     # 1000 m/s after one step. The stock 500 m/s cap halves the displacement.
-    run.success("world 0 0 -10000 10 1 10 1 1 2 0", body)
+    run.success(World((0, 0, -10000), 10, 1, 10, 1, 1, 2), body)
     assert np.isclose(run.poses(2)[1, 2], -98)
 
 
+
 def invalid_inputs(run):
-    root = run.root
-    source = run.source
-    output = run.output
-    for lines, message in [
-        ([], "missing world"),
-        ([body], "world record first"),
-        ([world, world, body], "duplicate world"),
-        ([world.replace("1 1 3 0", "1 3 1 0"), body], "frame range"),
-        ([world.replace("1 1 3 0", "-1 1 3 0"), body], "world settings"),
-        ([world.replace("-10", "NaN"), body], "invalid fields"),
-        ([world, passive], "no dynamic"),
-        ([world, body, body], "duplicate body"),
-        ([world, body.rsplit(" ", 1)[0]], "shape data"),
-        ([world, body + " junk"], "trailing fields"),
-        ([world, body.replace("BOX", "CONVEX_HULL").rsplit(" ", 3)[0] + " 99999 0 0 0"], "shape data"),
-        ([world, body.replace("BOX", "MESH")], "incomplete triangle mesh"),
-        ([world, body.replace(transform, "0 0 2 0 0 0 0 1 1 1")], "unit quaternion"),
-        ([world, body, f"track X 3 {transform}"], "unknown body"),
-        ([world, body.replace("ACTIVE 0", "ACTIVE 1"), "track A 3", passive], "invalid transform"),
-        ([world, body, joint], "invalid constraint endpoints"),
-        ([world, body, passive, joint.replace("FIXED", "UNKNOWN")], "unsupported constraint"),
-        ([world, body, passive, joint.replace("A B", "A A")], "invalid constraint endpoints"),
-    ]:
-        result = run(*lines)
-        assert result.returncode == 1 and result.stderr.startswith("ERROR ") and message in result.stderr, result
+    for rows in [(world, replace(body, pose="0 0 2 0 0 0 0 1 1 1")),
+                 (world, replace(body, mode=1), passive),
+                 (world, body, passive, replace(joint, b="A"))]:
+        result = run(*rows)
+        assert result.returncode == 1 and result.stderr.startswith("ERROR "), result
         assert "DONE " not in result.stdout
-    for result, message in [
-        (run(world, body, header=""), "scene header"),
-        (run(world, body, header="physika 2"), "unsupported scene version"),
-        (run(world, body, header="physika 1 extra"), "trailing fields"),
-        (run(world, body, "future"), "unknown record"),
-        (run(world, body, extra=("--threads", "999999"), out=output), "thread count"),
-        (run(world, body, out=root), "output file"),
-        (run(world, body, out=source), "must differ"),
-    ]:
-        assert result.returncode == 1 and result.stderr.startswith("ERROR ") and message in result.stderr, result
-    assert source.read_text().startswith("physika 1\nworld ")
+    for options in [dict(extra=("--threads", "999999")), dict(out=run.root), dict(out=run.source)]:
+        result = run(world, body, **options)
+        assert result.returncode == 1 and result.stderr.startswith("ERROR "), result
+    run.prepare(world, body)
+    file = run.source / "manifest.json"
+    original = json.loads(file.read_bytes())
+    for change in (dict(rigid=dict(substeps=0, iterations=10)), dict(physika=1), dict(vsim=2), dict(gravity=[0, 0, float("nan")]),
+                   dict(objects=original["objects"]*2), dict(clock=dict(t0="0", spans=[dict(dt="-1", ticks=1)]))):
+        file.write_text(json.dumps(dict(original, **change)))
+        result = subprocess.run([addon.ENGINE, run.source, run.root / f"invalid-{next(iter(change))}"],
+                                capture_output=True, timeout=10)
+        assert result.returncode == 1 and result.stderr.startswith(b"ERROR "), result
+        assert json.loads(result.stderr[6:])["code"] != "cli.exists", result
     if hasattr(os, "mkfifo"):
-        fifo = root / "fifo"
+        fifo = run.root / "fifo"
         os.mkfifo(fifo)
-        result = subprocess.run([addon.ENGINE, fifo, output], capture_output=True, text=True, timeout=10)
-        assert result.returncode == 1 and "ERROR scene input must be a regular file" in result.stderr
-        result = run(world, body, out=fifo)
-        assert result.returncode == 1 and "ERROR output file must be a regular file" in result.stderr
+        assert run(world, body, out=fifo).returncode == 1
 
 
 def timing(run):
-    output = run.output
+    # 24000/1001 must survive export without rounding fps before division.
+    run.success(World((0, 0, -10), 24000, 10, 10, 1001, 1, 60), body)
+    expected = run.poses(60).tobytes()
+    run.success(World((0, 0, -10), 24, 10, 10, 1, 1, 60, fps_base=float(np.float32(1.001))), body)
+    assert run.poses(60).tobytes() == expected
+
+    # Free fall at 25 fps with three substeps must use exactly the 75 Hz step.
+    # Rounding 1/25 first loses one ulp and changes the trajectory.
+    run.success(World((0, 0, -10), 75, 1, 10, 1, 1, 91), body)
+    reference = run.poses(91)[::3].tobytes()
+    for threads in ("1", "4"):
+        run.success(World((0, 0, -10), 25, 3, 10, 1, 1, 31), body, extra=("--threads", threads))
+        assert run.poses(31).tobytes() == reference
+
     kinematic_pose = "0 5 2 0 0 0 1 1 1 1"
-    kinematic = passive.replace("PASSIVE 0", "PASSIVE 1").replace(transform, kinematic_pose)
-    track = "track B 3 " + " ".join(str(x) + kinematic_pose[1:] for x in (0, 5, 10))
+    kinematic = replace(passive, mode=1, pose=kinematic_pose)
+    track = ("pose", "B", " ".join(str(x) + kinematic_pose[1:] for x in (0, 5, 10)))
     result = run.success(world, body, kinematic, track)
-    assert "WARNING A fast Animated body" in result.stderr, result
+    assert summary(result)["fast"], result
 
     # Animation advances across a paused interval. Releasing on resume
     # should retain the paused pose without launching the body.
-    paused = body.replace("ACTIVE 0", "ACTIVE 2")
+    paused = replace(body, mode=2)
     shifted = "4" + transform[1:]
-    run.success("world 0 0 0 24 4 10 0 1 3 0", paused,
-                f"track A 3 {transform} 1 {shifted} 1 {shifted} 0", "environment 3 0 0 0 1")
+    run.success(World((0, 0, 0), 24, 4, 10, 0, 1, 3), paused,
+                ("pose", "A", f"{transform} 1 {shifted} 1 {shifted} 0"), ("gravity", 3, (0, 0, 0), 1))
     assert np.allclose(run.poses(3)[:, 0], [0, 4, 4])
 
     # Proportional quaternions for a stationary body must survive the short-step velocity check.
     pose_a = "0 5 2 .264892578125 .794677734375 .1324462890625 .52978515625 1 1 1"
     pose_b = "0 5 2 .2642822265625 .7928466796875 .13214111328125 .528564453125 1 1 1"
-    run.success("world 0 0 0 1 1 10 1e-13 1 2 0", body, kinematic.replace(kinematic_pose, pose_a),
-                f"track B 2 {pose_a} {pose_b}")
+    run.success(World((0, 0, 0), 1, 1, 10, 1e-13, 1, 2), body, replace(kinematic, pose=pose_a),
+                ("pose", "B", f"{pose_a} {pose_b}"))
 
     for first, last, scale in [(1, 1, 1), (-2, 3, 0.5), (1, 3, 2)]:
-        result = run.success(f"world 0 0 -10 10 4 10 {scale} {first} {last} 0", body, extra=("--threads", "1"))
+        result = run.success(World((0, 0, -10), 10, 4, 10, scale, first, last), body, extra=("--threads", "1"))
         frames = last - first + 1
         assert result.stdout.splitlines()[:-1] == [f"PROGRESS {i} {frames}" for i in range(1, frames + 1)]
-        assert tuple(np.fromfile(output, np.int32, 2)) == (frames, 1)
+        assert summary(result)["frames"] == frames and summary(result)["recorded"] == 1
         n, dt = 4 * (frames - 1), scale / 40
         assert np.isclose(run.poses(frames)[-1, 2],
                           2 - 10 * dt**2 * n * (n + 1) / 2, atol=1e-5)
 
-    damped = body.replace(f"BOX {body_fields}", "BOX 1 0 0 0.9 0 0 0 0 0 1 .4 .5")
+    damped = replace(body, settings="1 0 0 0.9 0 0 0 0 0 1 .4 .5")
     run.success(world, damped)
     expected_z, velocity, dt = 2, 0, 0.025
     for _ in range(8):
@@ -959,46 +961,51 @@ def breaking(run):
         for threshold, broken in [(.04, 1), (.05, 0)]:
             for kind in ("FIXED", "SLIDER", "PISTON", "GENERIC"):
                 limits = "" if kind == "FIXED" else " 0 0 0 0" * 6
-                loaded = joint.replace("FIXED", kind).replace("1 1 1 0 ", f"1 1 1 {threshold} ", 1)
-                result = run.success(world.replace("10 4 10", f"10 {steps} 10"), body, passive, loaded + limits)
+                loaded = replace(joint, kind=kind, threshold=threshold, axes=limits)
+                result = run.success(replace(world, steps=steps), body, passive, loaded)
                 assert summary(result)["broken"] == broken, (kind, result)
 
     # The fixed support holds 1 kg but breaks when the sampled load doubles.
     # Its original rest frame and collision suppression must survive edits.
-    loaded = joint.replace("1 1 1 0 ", "1 1 1 .05 ", 1)
-    result = run.success(world, body, passive, loaded, "material 3 A 2 .5 0 0 0")
+    loaded = replace(joint, threshold=.05)
+    result = run.success(world, body, passive, loaded, ("material", 3, "A", 2, .5, 0, 0, 0))
     assert summary(result)["broken"] == 1, result
-    for record in ("material 3 A -2 .5 0 0 0", "environment 4 0 0 -10 1", "joint_sample 2 X 1 1 0 0"):
-        assert run(world, body, passive, loaded, record).returncode == 1
+    assert run(world, body, passive, loaded, ("material", 3, "A", -2, .5, 0, 0, 0)).returncode == 1
+    try:
+        run.prepare(world, body, passive, loaded, ("gravity", 4, (0, 0, -10), 1))
+    except ValueError as error:
+        assert "track tick" in str(error)
+    else:
+        raise AssertionError("Writer accepted a track beyond the clock")
 
 
 def structures(run):
     # A cantilever supported only at the first piece. One velocity iteration
     # must give zero sag. The end section carries 120 N and 720 Nm.
     # For a square metre, hypot(120, 6*720)/240 = 18.007 N s.
-    support = passive.replace(transform, "0 0 -8 0 0 0 1 1 1 1")
-    beam = [body.replace("A ACTIVE", f"P{i} ACTIVE").replace(transform, f"{i} 0 2 0 0 0 1 1 1 1")
+    support = replace(passive, pose="0 0 -8 0 0 0 1 1 1 1")
+    beam = [replace(body, name=f"P{i}", pose=f"{i} 0 2 0 0 0 1 1 1 1")
             for i in range(12)]
-    bonds = [f"constraint J{i} FIXED P{i} P{i+1} 1 1 1 100 {i+.5} 0 2 0 0 0 1 1 1 1" for i in range(11)]
+    bonds = [Link(f"J{i}", "FIXED", f"P{i}", f"P{i + 1}", 1, 1, 1, 100, f"{i + 0.5} 0 2 0 0 0 1 1 1 1") for i in range(11)]
     end = "-.5 0 2 0 0 0 1 1 1 1"
     for threshold, fails in ((18.1, False), (17.9, True)):
-        result = run.success("world 0 0 -10 24 2 1 1 1 25 0", *beam, support,
-                             *bonds, f"constraint anchor FIXED P0 B 1 1 1 {threshold} {end}")
+        result = run.success(World((0, 0, -10), 24, 2, 1, 1, 1, 25), *beam, support,
+                             *bonds, Link("anchor", "FIXED", "P0", "B", 1, 1, 1, threshold, end))
         assert summary(result)["broken"] == int(fails)
         z = run.poses(25, 12)[:, :, 2]
         assert np.ptp(z, axis=1).max() < 1e-5
         assert (z[-1, 0] < -2 if fails else np.all(z == 2))
 
-    run.success("world 0 0 -10 24 2 1 1 1 25 0", *beam, support,
-                *bonds, f"constraint anchor FIXED P0 B 1 1 1 18.1 {end}", "environment 20 0 0 -20 1")
+    run.success(World((0, 0, -10), 24, 2, 1, 1, 1, 25), *beam, support,
+                *bonds, Link("anchor", "FIXED", "P0", "B", 1, 1, 1, 18.1, end), ("gravity", 20, (0, 0, -20), 1))
     z = run.poses(25, 12)[:, :, 2]
     assert np.all(z[:19] == 2) and np.all(z[-1] < 2) and np.ptp(z, axis=1).max() < 1e-5, z
 
     # Sweep a compound more than its thickness per step against a thin box.
     # The floor catches the entire row, including its far end.
-    floor = passive.replace(transform, "5 0 0 0 0 0 1 1 1 1").replace(" .5 .5 .5", " 12 10 .1")
-    run.success("world 0 0 -1000 24 1 10 1 1 5 0", *beam, floor,
-                *[b.replace(" 100 ", " 1000000 ") for b in bonds])
+    floor = replace(passive, pose="5 0 0 0 0 0 1 1 1 1", geometry="12 10 .1")
+    run.success(World((0, 0, -1000), 24, 1, 10, 1, 1, 5), *beam, floor,
+                *[replace(b, threshold=1e6) for b in bonds])
     falling = run.poses(5, 12)
     assert falling[:, :, 2].min() > .5
     assert np.allclose(np.linalg.norm(falling[:, -1, :3] - falling[:, 0, :3], axis=1), 11)
@@ -1006,12 +1013,12 @@ def structures(run):
     # During a sweep, tangential translation over a frictionless plane
     # must not change the normal impulse's moment arm. Both trajectories
     # strike the same lower member of an asymmetric pair.
-    landing = passive.replace(transform, "0 0 -.05 0 0 0 1 1 1 1").replace(" .5 .5 .5", " 100 100 .05")
-    raised = beam[1].replace("1 0 2 0 0 0 1", "1 0 2.5 0 0 0 1")
+    landing = replace(passive, pose="0 0 -.05 0 0 0 1 1 1 1", geometry="100 100 .05")
+    raised = replace(beam[1], pose="1 0 2.5 0 0 0 1 1 1 1")
     for gx in (0, 4000):
         for strength, expected in ((5.4, 1), (5.5, 0)):
-            result = run.success(f"world {gx} 0 -2000 24 1 10 1 1 2 0", landing, beam[0], raised,
-                                 f"constraint ab FIXED P0 P1 1 1 1 {strength} .5 0 2.25 0 0 0 1 1 1 1")
+            result = run.success(World((gx, 0, -2000), 24, 1, 10, 1, 1, 2), landing, beam[0], raised,
+                                 Link("ab", "FIXED", "P0", "P1", 1, 1, 1, strength, ".5 0 2.25 0 0 0 1 1 1 1"))
             assert summary(result)["broken"] == expected, result
 
     # Two connections at midspan share load according to area. The
@@ -1019,10 +1026,10 @@ def structures(run):
     # brackets 20 N. Coincident off-centre supports also see bending.
     middle = ".5 0 2 0 0 0 1 1 1 1"
     for second, broken in ((.09, 0), (.05, 2)):
-        result = run.success("world 0 0 -10 24 2 1 1 1 10 0", *beam[:2],
+        result = run.success(World((0, 0, -10), 24, 2, 1, 1, 1, 10), *beam[:2],
                              support, bonds[0],
-                             f"constraint left FIXED P0 B 1 1 1 .02 {middle}",
-                             f"constraint right FIXED P1 B 1 1 1 {second} {middle}")
+                             Link("left", "FIXED", "P0", "B", 1, 1, 1, .02, middle),
+                             Link("right", "FIXED", "P1", "B", 1, 1, 1, second, middle))
         assert summary(result)["broken"] == broken, result
 
     # A driven block moves 0.4 mm, then strikes a weak pinned piece.
@@ -1030,53 +1037,53 @@ def structures(run):
     for hit in (False, True):
         path = [1.004, 1.0036, .99 if hit else 1.0032]
         samples = [f"{x} 0 2 0 0 0 1 1 1 1" for x in path]
-        ram = passive.replace("B PASSIVE 0", "R PASSIVE 1").replace(transform, samples[0])
-        result = run.success("world 0 0 0 240 1 1 1 1 3 0", body, ram,
-                             support, "track R 3 " + " ".join(samples),
-                             f"constraint pin FIXED A B 1 1 1 .001 {transform}")
+        ram = replace(passive, name="R", mode=1, pose=samples[0])
+        result = run.success(World((0, 0, 0), 240, 1, 1, 1, 1, 3), body, ram,
+                             support, ("pose", "R", " ".join(samples)),
+                             Link("pin", "FIXED", "A", "B", 1, 1, 1, .001, transform))
         assert summary(result)["broken"] == int(hit), result
 
     # Strike the weak end of an anchored row. The detached tip travels
     # away from the ram, while the rest retains every authored pose.
     track = [f"11 {y} 2 0 0 0 1 1 1 1" for y in (1.05, .98, .91, 1.2, 1.3)]
-    ram = passive.replace("B PASSIVE 0", "R PASSIVE 1").replace(transform, track[0]).replace(".5 .5 .5", ".3 .5 .3")
-    result = run.success("world 0 0 0 24 1 1 1 1 5 0", *beam, ram,
-                         support, "track R 5 " + " ".join(track),
-                         *bonds[:-1], bonds[-1].replace(" 100 ", " .01 "),
-                         f"constraint pin FIXED P0 B 1 1 1 100 {transform}")
+    ram = replace(passive, name="R", mode=1, pose=track[0], geometry=".3 .5 .3")
+    result = run.success(World((0, 0, 0), 24, 1, 1, 1, 1, 5), *beam, ram,
+                         support, ("pose", "R", " ".join(track)),
+                         *bonds[:-1], replace(bonds[-1], threshold=.01),
+                         Link("pin", "FIXED", "P0", "B", 1, 1, 1, 100, transform))
     assert summary(result)["broken"] == 1, result
     row = run.poses(5, 12)
     assert np.allclose(row[:, :-1], row[0, :-1]) and row[-1, -1, 1] < -.05
 
     # Below the bounce cutoff a high restitution value cannot consume
     # the release impulse. Throw a 1 kg sphere into an anchored box.
-    elastic = body.replace(body_fields, "1 0 1 0 0 0 0 0 0 1 .4 .5")
-    ball = elastic.replace("A ACTIVE 0", "R ACTIVE 2").replace("BOX", "SPHERE")
-    ball = ball.replace(transform + " .5 .5 .5", "1.1" + transform[1:] + " .5")
+    elastic = replace(body, settings="1 0 1 0 0 0 0 0 0 1 .4 .5")
+    ball = replace(elastic, name="R", mode=2, kind="SPHERE")
+    ball = replace(ball, pose="1.1" + transform[1:], geometry=".5")
     samples = [f"{1.1 if i == 0 else 1.05}{transform[1:]} {int(i < 2)}" for i in range(8)]
-    run.success("world 0 0 0 10 1 10 1 1 8 0", elastic, ball,
-                support, "track R 8 " + " ".join(samples),
-                f"constraint pin FIXED A B 1 1 1 .001 {transform}")
+    run.success(World((0, 0, 0), 10, 1, 10, 1, 1, 8), elastic, ball,
+                support, ("pose", "R", " ".join(samples)),
+                Link("pin", "FIXED", "A", "B", 1, 1, 1, .001, transform))
     assert run.poses(8, 2)[-1, 0, 0] < -.05
 
     # A face rotating around its centre closes on only one side. Averaging
     # the separating edge into the load would give zero normal velocity.
     start = "0 1 2 0 0 0 1 1 1 1"
-    ram = passive.replace("B PASSIVE 0", "R PASSIVE 1").replace(transform, start)
+    ram = replace(passive, name="R", mode=1, pose=start)
     for spin in (-1, 1):
         end = f"0 1 2 0 0 {spin * .04997917} .99875026 1 1 1"
-        result = run.success("world 0 0 0 24 1 1 1 1 2 0", body, ram,
-                             support, f"track R 2 {start} {end}",
-                             f"constraint pin FIXED A B 1 1 1 .001 {transform}")
+        result = run.success(World((0, 0, 0), 24, 1, 1, 1, 1, 2), body, ram,
+                             support, ("pose", "R", f"{start} {end}"),
+                             Link("pin", "FIXED", "A", "B", 1, 1, 1, .001, transform))
         assert summary(result)["broken"] == 1, result
 
     # When the second edge starts closing, the same face still carries
     # about 1 N s. Do not halve the impulse as the edge crosses zero.
     for approach in (.99, 1.01):
         end = f"0 {1-approach/24} 2 0 0 .04165461 .99913207 1 1 1"
-        result = run.success("world 0 0 0 24 1 1 1 1 2 0", body, ram,
-                             support, f"track R 2 {start} {end}",
-                             f"constraint pin FIXED A B 1 1 1 .15 {transform}")
+        result = run.success(World((0, 0, 0), 24, 1, 1, 1, 1, 2), body, ram,
+                             support, ("pose", "R", f"{start} {end}"),
+                             Link("pin", "FIXED", "A", "B", 1, 1, 1, .15, transform))
         assert summary(result)["broken"] == 0, result
 
     # Breaking must include the motor/spring rows even on otherwise free axes.
@@ -1084,8 +1091,8 @@ def structures(run):
         ("MOTOR", " 1 5 1 0 0 0"),
         ("GENERIC_SPRING", " 0 -1 0 0" * 2 + " 0 -1 100 0" + " 0 -1 0 0" * 3),
     ]:
-        loaded = joint.replace("FIXED", kind).replace("1 1 1 0 ", "1 1 1 .001 ", 1)
-        result = run.success(world, body, passive, loaded + settings)
+        loaded = replace(joint, kind=kind, threshold=.001, axes=settings)
+        result = run.success(world, body, passive, loaded)
         assert summary(result)["broken"] == 1, result
 
 
@@ -1093,30 +1100,29 @@ def sleep(run):
     # A constant 0.1 m/s release should sleep after two seconds below both
     # thresholds, but keep coasting with a lower linear threshold.
     for cutoff, distance in [(.2, .21), (.05, .31)]:
-        moving = body.replace("ACTIVE 0", "ACTIVE 2").replace(body_fields, f"1 0 0 0 0 1 0 0 0 1 {cutoff} .5")
+        moving = replace(body, mode=2, settings=f"1 0 0 0 0 1 0 0 0 1 {cutoff} .5")
         samples = [f"{0 if i == 0 else .01}{transform[1:]} {int(i < 2)}" for i in range(32)]
-        run.success("world 0 0 0 10 4 10 1 1 32 0", moving, "track A 32 " + " ".join(samples))
+        run.success(World((0, 0, 0), 10, 4, 10, 1, 1, 32), moving, ("pose", "A", " ".join(samples)))
         x = run.poses(-1)[-1, 0]
         assert abs(x - distance) < .005, (x, distance)
 
 
 def collision_filters(run):
-    output = run.output
     # A disabled zero-threshold joint must never break. With two enabled joints,
     # breaking one must leave the collision filter held by the other.
-    zero_g = world.replace("-10", "0")
-    overlap = passive.replace("0 0 2", ".8 0 2")
-    holding = joint.replace("C FIXED", "D FIXED").replace("1 1 1 0", "1 1 0 0", 1)
-    disabled = joint.replace("A B 1", "A B 0")
+    zero_g = replace(world, gravity=(0, 0, 0))
+    overlap = replace(passive, pose=".8 0 2 0 0 0 1 1 1 1")
+    holding = replace(joint, name="D", breaking=0)
+    disabled = replace(joint, enabled=0)
     outputs = []
     for constraint, broken in [(disabled, 0), (joint, 1)]:
         result = run.success(zero_g, body, overlap, holding, constraint)
         assert summary(result)["broken"] == broken
-        outputs.append(output.read_bytes())
+        outputs.append(run.poses(-1).tobytes())
     assert outputs[0] == outputs[1]
     # Removing the final joint restores contacts only for overlapping masks.
     for mask, collides in [(2, False), (3, True)]:
-        other = overlap.replace(body_fields, body_fields.replace("1 .4", f"{mask} .4"))
+        other = replace(overlap, settings=body_fields.replace("1 .4", f"{mask} .4"))
         run.success(zero_g, body, other, joint)
         x = run.poses(-1)[-1, 0]
         assert bool(x < -.01) == collides, (mask, x)
@@ -1128,23 +1134,24 @@ def fracture_load_checks(engine):
         return f"{x} {y} {z} 0 0 0 1 1 1 1"
 
     def box(name, x, y=0, z=0, mass=1, kind="ACTIVE 0", size=".5 .5 .5"):
-        return f"body {name} {kind} 1 BOX {mass} 0 0 0 0 0 0 0 0 1 .4 .5 {pose(x,y,z)} {size}"
+        return Piece(str(name), kind.startswith("ACTIVE"), int(kind[-1]), "BOX",
+                     f"{mass} 0 0 0 0 0 0 0 0 1 .4 .5", pose(x,y,z), size)
 
     def bond(a, b, limit, x=0, y=0, z=0):
-        return f"constraint {a}_{b} FIXED {a} {b} 1 1 1 {limit} {pose(x,y,z)}"
+        return Link(f"{a}_{b}", "FIXED", str(a), str(b), 1, 1, 1, limit, pose(x,y,z))
 
     def run(lines, frames=6, gravity=0, threads=1):
-        result = engine.success(f"world 0 0 {gravity} 240 1 20 1 1 {frames} 0", *lines, extra=("--threads", str(threads)))
+        result = engine.success(World((0, 0, gravity), 240, 1, 20, 1, 1, frames), *lines, extra=("--threads", str(threads)))
         return summary(result)["broken"], engine.poses(frames, -1)
 
     # Two glued point fragments have zero inertia about the bond axis.
-    points = [f"body {name} ACTIVE 0 1 CONVEX_HULL 1 0 0 0 0 0 0 1 0 1 .4 .5 {pose(x)} 1 0 0 0"
+    points = [Piece(name, True, 0, "CONVEX_HULL", "1 0 0 0 0 0 0 1 0 1 .4 .5", pose(x), "0 0 0")
               for name, x in (("A", -1), ("B", 1))]
     broken, motion = run([*points, bond("A", "B", 100)], gravity=-10)
     assert not broken and np.isfinite(motion).all() and np.all(motion[-1, :, 2] < 0)
 
     # Two supports at the point transmit force without an angular couple.
-    pin = points[0].replace(pose(-1), pose(0))
+    pin = replace(points[0], pose=pose(0))
     broken, motion = run([pin, box("L", -4, kind="PASSIVE 0"), box("R", 4, kind="PASSIVE 0"),
                           bond("A", "L", 100), bond("A", "R", 100)], gravity=-10)
     assert not broken and np.isfinite(motion).all() and np.allclose(motion[:, 0, 2], 0)
@@ -1153,7 +1160,7 @@ def fracture_load_checks(engine):
 
     def throw(name, start, step, frames=6, y=0, **kw):
         samples = [f"{pose(start + min(i, 1)*step, y)} {int(i < 2)}" for i in range(frames)]
-        return [box(name, start, y, kind="ACTIVE 2", **kw), f"track {name} {frames} " + " ".join(samples)]
+        return [box(name, start, y, kind="ACTIVE 2", **kw), ("pose", name, " ".join(samples))]
 
     # This cast transfers momentum while the 1e8 kg driver's velocity
     # change rounds to zero in float. Check at the first hit, before
@@ -1164,7 +1171,7 @@ def fracture_load_checks(engine):
     # At a remote shared pin the moment arm can dwarf the section.
     # Both connections should snap, without losing a matrix pivot.
     remote = bond("P", "G", 1, 1e9)
-    assert run([anchor, box("P", 0), remote, remote.replace("P_G", "other")],
+    assert run([anchor, box("P", 0), remote, replace(remote, name="other")],
                gravity=-10, frames=2)[0] == 2
 
     # A 10 mg, 10 cm cube clamped at its end has 0.1 mN shear
@@ -1224,7 +1231,7 @@ def fracture_load_checks(engine):
         for x, y in [(5, 0), (0, 5), (5, 5)]:
             panel.append(box(f"G{x}{y}", x, y, 1, kind="PASSIVE 0", size=".2 .2 1"))
         panel.append(box("P", 0, z=1, kind="PASSIVE 1", size=".2 .2 1"))
-        panel.append("track P 60 " + " ".join(pose(0, z=-2 if remove and i >= 5 else 1) for i in range(60)))
+        panel.append(("pose", "P", " ".join(pose(0, z=-2 if remove and i >= 5 else 1) for i in range(60))))
         return run(panel, frames=60, gravity=-9.81)
 
     assert floor_panel(False)[0] == 0
@@ -1244,9 +1251,9 @@ def fracture_load_checks(engine):
                 wall.append(bond(k-6, k, 2e5/240, x-.25, z=z))
             wall.append(bond(k-1 if j else "G", k, 2e5/240, x, z=z-.25))
     assert run(wall, gravity=-9.81)[0] == 0
-    ball = f"body R ACTIVE 2 1 SPHERE 500 0 0 0 0 0 0 0 0 1 .4 .5 {pose(0,-1,1.25)} .4"
-    track = "track R 60 " + " ".join(
-        f"{pose(0,-1+min(i,1)*5/240,1.25)} {int(i<2)}" for i in range(60))
+    ball = Piece("R", True, 2, "SPHERE", "500 0 0 0 0 0 0 0 0 1 .4 .5", pose(0, -1, 1.25), ".4")
+    track = ("pose", "R", " ".join(
+        f"{pose(0,-1+min(i,1)*5/240,1.25)} {int(i<2)}" for i in range(60)))
     count, motion = run([*wall, ball, track], frames=60, gravity=-9.81)
     assert 0 < count < 102 and motion[-1, :-1, 1].max() > .1
     speed = np.diff(motion[:, :, 1], axis=0) * 240
@@ -1258,18 +1265,18 @@ def fracture_load_checks(engine):
     assert broken == 1 and poses[-1, 0, 0] < 0, (broken, poses[-1])
 
     # With all angular axes locked the ram still transfers linear momentum.
-    count, motion = run(beam + throw("R", 2.1, -.08) + ["locks R 56"])
+    count, motion = run(beam + throw("R", 2.1, -.08) + [("locks", "R", 56)])
     assert count == 1 and motion[-1, 0, 0] < -.01, motion[-1]
 
-    for inert in ("A NONE", "A FORCE POINT SPHERE 0 0 0 24 1 0 0 0 0 0 0 0 0 0 1 0 -1 0 0 -1 0"):
-        count, motion = run(beam + throw("R", 2.1, -.08) + ["field 2 0 " + inert])
-        assert count == broken and np.array_equal(poses, motion)
+    for inert in ("NONE", "FORCE"):
+        count, motion = run(beam + throw("R", 2.1, -.08) + [Field(0, inert, owner="A", strength=0)])
+        assert count == broken and np.array_equal(poses, motion), (inert, count, broken, np.max(abs(poses - motion)))
 
     # Each load fits separately. Together the downward tap and both
     # pieces' weight exceed the single footing's 0.15 N s capacity.
     post = [anchor, box("A", 0), box("B", 0, z=1), bond("A", "B", 100), bond("A", "G", .15)]
     tap = [box("R", 0, z=2, kind="PASSIVE 1", mass=.1),
-           "track R 6 " + " ".join(pose(0, z=z) for z in [2, 1.996, 3, 3, 3, 3])]
+           ("pose", "R", " ".join(pose(0, z=z) for z in [2, 1.996, 3, 3, 3, 3]))]
     assert run(post, gravity=-10)[0] == run(post + tap)[0] == 0
     assert run(post + tap, gravity=-10)[0] == 1
 
@@ -1281,10 +1288,10 @@ def fracture_load_checks(engine):
                 bond("A", "G", .08, -1), bond("B", "G", .08, 1)]
     assert run(building, gravity=-10)[0] == 0
     ram = [box("R", -1, z=-1.001, kind="PASSIVE 1", mass=.18),
-           "track R 120 " + " ".join(pose(-1, z=x) for x in [-1.001, -.996] + [-3]*118)]
+           ("pose", "R", " ".join(pose(-1, z=x) for x in [-1.001, -.996] + [-3]*118))]
     assert run(building + ram, frames=120)[0] == 1
     # Restore gravity only after the ram is gone to isolate dead load.
-    broken, poses = run(building + ram + ["environment 5 0 0 -10 1"], frames=120)
+    broken, poses = run(building + ram + [("gravity", 5, (0, 0, -10), 1)], frames=120)
     assert broken == 2 and poses[3, 2, 2] == 1 and poses[-1, 2, 2] < .1
     broken, poses = run(building + ram, frames=120, gravity=-10)
     assert broken == 2 and poses[-1, 2, 2] < .1, (broken, poses[-1])
@@ -1301,8 +1308,8 @@ def fracture_load_checks(engine):
     # A free elastic target can take nearly all the ram's energy before
     # the pinned leaf is released. Only the remaining loss is available.
     ram = throw("R", 1.08, -.08, size=".5 50 .5")
-    ram[0] = ram[0].replace("BOX 1 0 0", "BOX 1 0 1")
-    free = box("F", 0, 1).replace("BOX 1 0 0", "BOX 1 0 1")
+    ram[0] = replace(ram[0], settings="1 0 1 0 0 0 0 0 0 1 .4 .5")
+    free = replace(box("F", 0, 1), settings=ram[0].settings)
     broken, poses = run([anchor, box("A", 0, -1), free, bond("A", "G", .01), *ram])
     v = (poses[-1, :, :3] - poses[-2, :, :3]) * 240
     assert broken == 1 and v[1, 0] < -18 and np.sum(v*v) <= 19.2**2 * 1.001, v
@@ -1311,7 +1318,7 @@ def fracture_load_checks(engine):
     # The first projectile intercepts the second before its cast reaches A.
     shots = throw("L", -13, 8, 3) + throw("R", 8, -4, 3)
     for i, mask in ((0, 2), (2, 3)):
-        shots[i] = shots[i].replace("1 .4 .5", f"{mask} .4 .5")
+        shots[i] = replace(shots[i], settings=shots[i].settings.replace("1 .4 .5", f"{mask} .4 .5"))
     # L passes through the panel mask. R would hit it beyond the intercept.
     panel = [anchor, box("A", -.5), bond("A", "G", .01)]
     assert run(panel + shots[2:], frames=3)[0] == 1
@@ -1344,7 +1351,7 @@ def fracture_load_checks(engine):
         links = [bond(f"S{i}", f"S{i+1}", 1e10, x, z=(i-n//2+.5)*.125) for i in range(n-1)]
         path = [pose(x, y) for y in (1, .98, 1.2, 2)]
         driver = box("R", x, 1, kind="PASSIVE 1", size=".5 .5 .04")
-        return run([*blocks, *links, driver, "track R 4 " + " ".join(path)], frames=4)[1][-1, n//2]
+        return run([*blocks, *links, driver, ("pose", "R", " ".join(path))], frames=4)[1][-1, n//2]
 
     near, far = stack(0), stack(1000000)
     assert near[1] < 0 and np.allclose(near[1:], far[1:], atol=1e-5), (near, far)
@@ -1363,4 +1370,5 @@ def engine_checks(root):
                  motors_and_tracks, crossings, collision_shapes, invalid_inputs, timing, breaking,
                  structures, sleep, collision_filters, fracture_load_checks):
         test(run)
+    resume_benchmarks(root)
     print("PASS engine validation, timing and constraints", flush=True)

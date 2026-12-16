@@ -28,11 +28,17 @@ def _frame(scene, frames, camera):
         scene.frame_set(frame)
         graph = layer.depsgraph
         graph.update()
+        # Glass renders a separate, viewport-hidden child on each moving
+        # shard. The dependency graph contains the animated rigid parent.
+        proxies = {o.parent for o in visible if o.hide_viewport and not o.hide_render
+                   and o.type == 'MESH' and o.parent and o.parent.data == o.data
+                   and o.parent.get("physika_fracture_material") == "glass"}
         for instance in graph.object_instances:
             obj = instance.object
             owner = instance.parent if instance.is_instance else obj
-            if (obj.type != 'MESH' or obj.hide_render or owner.hide_render
-                    or owner.original not in visible or not instance.show_self):
+            proxy = not instance.is_instance and obj.original in proxies
+            if (obj.type != 'MESH' or not instance.show_self or
+                    (not proxy and (obj.hide_render or owner.hide_render or owner.original not in visible))):
                 continue
             matrix = view @ instance.matrix_world
             for corner in obj.bound_box:

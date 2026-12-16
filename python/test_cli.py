@@ -40,14 +40,21 @@ class TestCLI(unittest.TestCase):
             raise AssertionError(result)
         return result
 
+    def test_inspect_scene(self):
+        source = GENERATOR.with_name("break.vsim")
+        result = self.cli("inspect", source)
+        self.assertEqual(result["physika"], 2)
+        self.assertEqual(result["scene"]["tables"]["pieces"]["count"], 2)
+        self.assertEqual(self.cli("inspect", source / "manifest.json"), result)
+
     def test_install(self):
         spec = self.cli("help", "smoke")
         source = self.root / "intent.json"
-        manifest = dict(physika=1, objects=[dict(key="wall")], intent=[
+        manifest = dict(physika=2, objects=[dict(key="wall")], intent=[
             dict(kind="smoke", name="Cloud", targets=["wall"], material="wood_dust")])
         source.write_text(json.dumps(manifest))
         self.assertEqual(self.cli("inspect", source)["intent"][0]["profile"]["fall"], .28)
-        source.write_text(json.dumps(dict(physika=1, objects={}, intent=[])))
+        source.write_text(json.dumps(dict(physika=2, objects={}, intent=[])))
         self.assertEqual(self.cli("inspect", source, success=False)["code"], "intent.invalid")
         manifest["intent"][0]["implicit"] = True
         source.write_text(json.dumps(manifest))
@@ -69,7 +76,12 @@ class TestCLI(unittest.TestCase):
         subprocess.run([info["blender"], "-c", "extension", "repo-add", "studio"], env=custom, check=True)
         subprocess.run([info["blender"], "-c", "extension", "install-file", "-r", "studio", "-e", archive],
                        env=custom, check=True)
-        custom["PYTHONPATH"] = str(archive.parent.parent)
+        # Expose the installed distribution ahead of the extension, without
+        # injecting a different CPython ABI's NumPy into Blender's startup.
+        modules = root / "host"
+        for package in ("physika_cli", "physika"):
+            shutil.copytree(archive.parent.parent / package, modules / package)
+        custom["PYTHONPATH"] = str(modules)
         subprocess.run([info["blender"], "-b", "--python-use-system-env", "--python-exit-code", "1", "--python-expr", """
 import physika_cli
 import addon_utils

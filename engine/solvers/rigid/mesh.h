@@ -282,9 +282,9 @@ static void partition(const Faces &faces, const std::vector<Crease> &creases, fl
       partition(half[i], edges[i], tolerance, parts, depth + 1);
 }
 
-static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassProperties &mass, float &material_mass, bool &integrated,
+static RefConst<Shape> active_mesh(const PieceSetup &b, float margin, MassProperties &mass, float &material_mass, bool &integrated,
                                   std::string_view key) {
-  const auto &v = b.shape.data;
+  const auto &v = b.shape->data;
   auto point = [&](size_t i) { return Vec3(v[i] * b.xf.s[0], v[i + 1] * b.xf.s[1], v[i + 2] * b.xf.s[2]); };
   Moments moments;
   DVec3 origin(point(0));
@@ -298,7 +298,7 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
     moments.add(DVec3(a) - origin, DVec3(d) - origin, DVec3(c) - origin);
   }
   if (faces.empty() || !std::isfinite(moments.volume))
-    throw std::runtime_error(b.name + ": active mesh has no usable triangles");
+    throw std::runtime_error(std::to_string(b.id) + ": active mesh has no usable triangles");
   // Open or non-manifold surfaces have no solid interior to partition.
   // Their triangles are the convex leaves. Keep Blender's origin and
   // GImpact's equal point masses instead of integrating a fictitious solid.
@@ -311,8 +311,8 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
       triangles.AddShape(p, Quat::sIdentity(), new MarginShape(t.a-p, t.b-p, t.c-p, margin));
     }
     auto result = triangles.Create();
-    if (!result.IsValid()) throw std::runtime_error(b.name + ": invalid active mesh surface");
-    auto squared = b.shape.mean_square;
+    if (!result.IsValid()) throw std::runtime_error(std::to_string(b.id) + ": invalid active mesh surface");
+    auto squared = b.shape->mean_square;
     if (squared[0] < 0) {
       // A plain triangle list has one vertex per corner.
       squared.fill(0);
@@ -415,13 +415,13 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
       if (component.volume > 0)
         solids.push_back(&component);
     if (solids.size() > max_parts)
-      throw std::runtime_error(b.name + ": too many disconnected mesh solids (limit 4096)");
+      throw std::runtime_error(std::to_string(b.id) + ": too many disconnected mesh solids (limit 4096)");
     std::stable_sort(solids.begin(), solids.end(), [](auto a, auto b) { return a->volume < b->volume; });
     // Bound both rejected boxes and expensive solid-angle evaluations.
     size_t budget = max_parts * max_parts;
     auto charge = [&](size_t work) {
       if (work > budget)
-        throw std::runtime_error(b.name + ": mesh component validation exceeds complexity limit");
+        throw std::runtime_error(std::to_string(b.id) + ": mesh component validation exceeds complexity limit");
       budget -= work;
     };
     std::vector<std::pair<Component *, Component *>> cavities;
@@ -456,7 +456,7 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
     using manifold::Manifold;
     auto validate = [&](const Manifold &region) {
       if (region.Status() != Manifold::Error::NoError)
-        throw std::runtime_error(b.name + ": non-manifold active mesh component");
+        throw std::runtime_error(std::to_string(b.id) + ": non-manifold active mesh component");
     };
     auto region = [&](Component &part) -> Manifold & {
       if (!part.region) {
@@ -480,7 +480,7 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
     auto require_empty = [&](const Manifold &intersection) {
       validate(intersection);
       if (intersection.Volume() > 0)
-        throw std::runtime_error(b.name + ": non-manifold active mesh with overlapping components");
+        throw std::runtime_error(std::to_string(b.id) + ": non-manifold active mesh with overlapping components");
     };
     // Check the whole cavity, including against previously removed voids.
     for (auto [owner, inner] : cavities) {
@@ -514,13 +514,13 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
         partition(component.surface, component.creases, tolerance, parts);
       }
     } catch (const std::runtime_error &e) {
-      throw std::runtime_error(b.name + ": " + e.what());
+      throw std::runtime_error(std::to_string(b.id) + ": " + e.what());
     }
     if (!path.empty() && !parts.empty())
       save_parts(path, key, parts);
   }
   if (parts.empty())
-    throw std::runtime_error(b.name + ": no solid mesh pieces");
+    throw std::runtime_error(std::to_string(b.id) + ": no solid mesh pieces");
   for (auto &piece : parts) {
     auto part = piece.shape;
     if (margin > 0)
@@ -529,9 +529,9 @@ static RefConst<Shape> active_mesh(const BodyRec &b, float margin, MassPropertie
   }
   auto r = compound.Create();
   if (!r.IsValid())
-    throw std::runtime_error(b.name + ": invalid mesh compound");
+    throw std::runtime_error(std::to_string(b.id) + ": invalid mesh compound");
   if (!std::isfinite(r.Get()->GetCenterOfMass().Abs().ReduceMax()))
-    throw std::runtime_error(b.name + ": collision compound centre exceeds solver precision");
+    throw std::runtime_error(std::to_string(b.id) + ": collision compound centre exceeds solver precision");
   return new OffsetCenterOfMassShape(r.Get(), center - r.Get()->GetCenterOfMass());
 }
 } // namespace physika::rigid

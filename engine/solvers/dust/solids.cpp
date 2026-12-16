@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "solids.h"
 #include <Jolt/Jolt.h>
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include <Jolt/Core/UnorderedSet.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
@@ -70,16 +71,18 @@ struct Solids::Data {
     RefConst<Shape> shape;
     Mat44 pose;
     bool active, compound;
+    int begin = 0, end = INT_MAX;
   };
   std::vector<Source> sources;
   bool changed = false;
+  std::vector<size_t> born, retired;
   void append(const Source &source);
   std::vector<Body> bodies;
   std::vector<size_t> roots, leaves;
   std::vector<Child> children;
   std::vector<size_t> order;
   std::vector<Node> tree;
-  int intervals = 1, recorded = 0;
+  int intervals = 1, recorded = 0, offset = 0;
 
   struct Departure { const Body *body; Vec3 point; };
   struct Contact {
@@ -100,6 +103,8 @@ struct Solids::Data {
       }
       if (++i != node.next) continue;
       auto &body = bodies[node.body];
+      auto &source = sources[body.owner];
+      if (interval + offset < source.begin || interval + offset >= source.end) continue;
       if (accept && !accept(body.owner)) continue;
       auto local = [](const Mat44 &pose, Vec3 p) {
         return pose.Multiply3x3Transposed(p-pose.GetTranslation());
@@ -210,13 +215,40 @@ static Mat44 transform(const Shape *shape, const float *p, const float *q) {
   return Mat44::sRotationTranslation(rotation, center);
 }
 
-void Solids::add(const JPH::Body &body, const BodyRec &record) {
+void Solids::add(const JPH::Body &body, const PieceSetup &record, int birth) {
   data->sources.push_back({body.GetShape(), body.GetCenterOfMassTransform(),
-                           record.becomes_dynamic(), record.children.size() > 1});
+                           record.becomes_dynamic(), record.children && record.children->size() > 1});
+  if (birth) {
+    data->sources.back().begin = birth;
+    data->born.push_back(data->sources.size()-1);
+  }
   data->append(data->sources.back());
 }
 
 // Each consumer uses the most recent shape at its next sweep.
+void Solids::retire(size_t id, const JPH::Body &body, int end) {
+  // Chips consume one substep immediately. Smoke consumes a complete
+  // trajectory later, including the intervals before the split.
+  if (!end) {
+    replace(id, *new EmptyShape());
+    return;
+  }
+  auto &source = data->sources[id];
+  source.end = end;
+  source.pose = body.GetCenterOfMassTransform();
+  data->retired.push_back(id);
+}
+
+void Solids::begin_frame() {
+  for (auto id : data->born) data->sources[id].begin = 0;
+  for (auto id : data->retired) {
+    data->sources[id].end = INT_MAX;
+    replace(id, *new EmptyShape());
+  }
+  data->born.clear();
+  data->retired.clear();
+}
+
 void Solids::replace(size_t id, const Shape &shape) {
   data->sources[id].shape = &shape;
   data->changed = true;
@@ -274,7 +306,8 @@ void Solids::record(const Frame &poses) {
   ++data->recorded;
 }
 
-void Solids::update(const Frame &poses, const Frame &animated, bool first) {
+void Solids::update(const Frame &poses, const Frame &animated, bool first, int offset) {
+  data->offset = offset;
   data->intervals = 1;
   if (data->changed) {
     // Rebuild leaves once for the whole batch. Rebase the previous
@@ -287,7 +320,7 @@ void Solids::update(const Frame &poses, const Frame &animated, bool first) {
     data->leaves.clear();
     for (size_t i = 0; i < roots.size(); ++i) {
       auto &old = bodies[roots[i]];
-      auto &source = data->sources[i];
+      auto source = data->sources[i];
       Vec3 delta = source.shape->GetCenterOfMass() - old.shape->GetCenterOfMass();
       source.pose = old.to.PreTranslated(delta);
       data->append(source);
@@ -308,6 +341,15 @@ void Solids::update(const Frame &poses, const Frame &animated, bool first) {
       auto &b = data->bodies[data->roots[id]];
       b.to = transform(b.shape, t.data(), t.data()+3);
     }
+  if (!data->retired.empty()) {
+    data->intervals = data->recorded + 1;
+    for (auto id : data->retired) {
+      if (offset + data->intervals < data->sources[id].end) continue;
+      auto &b = data->bodies[data->roots[id]];
+      b.to = data->sources[id].pose;
+      if (!b.intermediate.empty()) b.intermediate.resize(data->recorded, b.to);
+    }
+  }
   for (size_t i : data->roots) {
     auto &b = data->bodies[i];
     if (first) b.from = b.to;
@@ -366,7 +408,7 @@ bool Solids::crossing(const Vec3 &from, const Vec3 &to, Hit &hit,
 }
 
 bool Solids::move(XYZ start, XYZ &end, XYZ &velocity, float dt, float time) const {
-  if (dt == 0) return true;
+  if (dt == 0 || time >= 1) return true;
   Vec3 a(start[0],start[1],start[2]), b(end[0],end[1],end[2]);
   Vec3 v(velocity[0],velocity[1],velocity[2]);
   // Air integration supplies one frame trajectory. Split that line at
@@ -395,7 +437,8 @@ bool Solids::move(XYZ start, XYZ &end, XYZ &velocity, float dt, float time) cons
       v -= n * std::min(0.f, n.Dot(v - travel/(dt/steps)));
       // Drag makes mean travel differ from terminal velocity. Project
       // each independently, preserving the tangential air displacement.
-      remaining -= n * std::min(0.f, n.Dot(remaining - travel * float(steps-k-1)));
+      int end_interval = std::min(steps, data->sources[solid->owner].end);
+      remaining -= n * std::min(0.f, n.Dot(remaining - travel * float(end_interval-k-1)));
       a = lerp(a, b, fraction);
       b += n * std::max(0.f, skin - n.Dot(b-now));
       time += (1-time)*fraction;

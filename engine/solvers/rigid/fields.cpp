@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "state.h"
 #include <cfenv>
-#include <exception>
-#include <Jolt/Core/FPException.h>
 #include <Jolt/Geometry/ClosestPoint.h>
 
 namespace physika::rigid {
@@ -199,7 +197,7 @@ void ActiveField::nearest(Vec3 p, Vec3 v, Vec3 &delta, Vec3 &normal) const {
   search(search, 0, 0, order.size());
 }
 
-void Solver::State::apply_fields(int frame) {
+void Solver::State::apply_fields(int frame, const HostSampler &sample_host) {
   auto &bi = sys.GetBodyInterfaceNoLock();
   struct Target {
     BodyID id;
@@ -208,9 +206,9 @@ void Solver::State::apply_fields(int frame) {
   std::vector<Target> targets;
   for (size_t i = 0; i < ids.size(); ++i) {
     auto id = ids[i];
-    if (bi.GetMotionType(id) != EMotionType::Dynamic) continue;
+    if (!bi.IsAdded(id) || bi.GetMotionType(id) != EMotionType::Dynamic) continue;
     if (std::any_of(fields.begin(), fields.end(), [&](const auto &entry) {
-          return entry.second.owner == bodies[i].name;
+          return entry.second.owner == i;
         })) continue;
     targets.push_back({id, Vec3(bi.GetCenterOfMassPosition(id)), bi.GetLinearVelocity(id), Vec3::sZero()});
   }
@@ -225,16 +223,15 @@ void Solver::State::apply_fields(int frame) {
   // Batch consecutive physical fields. Each job owns a disjoint range of
   // targets, visiting fields and sources in their original order. A host
   // sample splits batches so its requests and additions stay ordered too.
-  auto sampled = [](const ActiveField &f) { return f.type == "TEXTURE" || f.type == "FLUID_FLOW"; };
   for (auto first = fields.cbegin(); first != fields.cend();) {
     if (first->second.type == "NONE") {
       ++first;
       continue;
     }
-    bool host = sampled(first->second);
+    bool host = first->second.host_sampled();
     auto last = std::next(first);
     if (!host)
-      while (last != fields.cend() && !sampled(last->second)) ++last;
+      while (last != fields.cend() && !last->second.host_sampled()) ++last;
     requests.clear();
     points.clear();
     auto evaluate = [&](size_t begin, size_t end) {
@@ -263,29 +260,7 @@ void Solver::State::apply_fields(int frame) {
       }
     };
     size_t count = host ? 1 : std::min<size_t>(jobs.GetMaxConcurrency(), targets.size());
-    if (count <= 1) {
-      evaluate(0, targets.size());
-    } else {
-      std::vector<std::exception_ptr> errors(count);
-      auto run = [&](size_t i) {
-        // Jolt enables hardware traps on some workers. Let field validation
-        // report invalid arithmetic just as it does on the calling thread.
-        [[maybe_unused]] FPExceptionDisableOverflow overflow;
-        [[maybe_unused]] FPExceptionDisableInvalid invalid;
-        [[maybe_unused]] FPExceptionDisableDivByZero divide;
-        try {
-          evaluate(i * targets.size() / count, (i + 1) * targets.size() / count);
-        } catch (...) {
-          errors[i] = std::current_exception();
-        }
-      };
-      auto *barrier = jobs.CreateBarrier();
-      for (size_t i = 0; i < count; ++i)
-        barrier->AddJob(jobs.CreateJob("Fields", Color::sGreen, [&run, i] { run(i); }));
-      jobs.WaitForJobs(barrier);
-      jobs.DestroyBarrier(barrier);
-      for (auto &error : errors) if (error) std::rethrow_exception(error);
-    }
+    parallel_ranges("Fields", targets.size(), count, evaluate);
     const auto &entry = *first;
     const auto &f = entry.second;
     first = last;

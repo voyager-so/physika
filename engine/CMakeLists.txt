@@ -1,6 +1,6 @@
 # Physika engine. SPDX-License-Identifier: MIT OR Apache-2.0
 cmake_minimum_required(VERSION 3.20...3.24)
-project(physika_engine CXX)
+project(physika_engine C CXX)
 set(CMAKE_CXX_STANDARD 17)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
@@ -13,6 +13,8 @@ set(USE_ASSERTS OFF CACHE BOOL "" FORCE)
 # Match C++ exception type information with the host runtime. On Apple Clang,
 # -fno-rtti can emit private copies of standard exception types.
 set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
+# Checkpoint readers and writers may report an I/O error inside StateRecorder.
+set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
 set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
 set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(JPH_USE_DX12 OFF CACHE BOOL "" FORCE)
@@ -79,6 +81,23 @@ function(patch_jolt path hash)
   endif()
 endfunction()
 
+# The upstream recorder assumes infallible streams. Release the body locks
+# on callback failure as well as on each normal or validation return.
+set(manager Jolt/Physics/Body/BodyManager.cpp)
+file(READ "${joltphysics_SOURCE_DIR}/${manager}" body_source)
+string(FIND "${body_source}" "void BodyManager::SaveState(" start)
+string(FIND "${body_source}" "void BodyManager::SaveBodyState(" end)
+math(EXPR length "${end} - ${start}")
+string(SUBSTRING "${body_source}" ${start} ${length} record)
+string(REPLACE "UnlockAllBodies();" "" scoped "${record}")
+string(REPLACE "LockAllBodies();" "LockAllBodies();
+    JPH_SCOPE_EXIT([this]{ UnlockAllBodies(); });" scoped "${scoped}")
+patch_jolt(${manager}
+  b473bd0263ac6b6e0c43a2f029b9a2d91decbea9ea13ec6aeee5ba2ef32fe4e1
+  "#include <Jolt/Physics/StateRecorder.h>" "#include <Jolt/Physics/StateRecorder.h>
+#include <Jolt/Core/ScopeExit.h>"
+  "${record}" "${scoped}")
+
 # Stop EPA before roundoff can make a vertex appear above its own face.
 patch_jolt(Jolt/Geometry/EPAPenetrationDepth.h
   a2e8dff0b05cc083b047f6797f9421b6c643e12724499992a15e28044c60c80e
@@ -142,11 +161,15 @@ set(slide_solve "friction.SolveVelocityConstraint(linear_velocity1, angular_velo
 set(resolve "table[(int)body2.GetMotionType()](body1, inv_m1, inv_i1, r1_plus_u, body2, r2, ccd_body->mContactNormal, normal_velocity_bias, friction_direction, contact_settings);")
 patch_jolt(Jolt/Physics/PhysicsSystem.cpp
   e3373f560e60cdd60ac0f237a4508cc78bf226789b07f0e8a7df11626cbece3d
+  # Structural edits made while rebuilding can invalidate contacts. Reset
+  # before applying the saved invalidations at the checkpoint boundary.
+  "if (!mBodyManager.RestoreState(inStream))" "mBodyManager.ValidateContactCacheForAllBodies();
+    if (!mBodyManager.RestoreState(inStream))"
   "JPH_NAMESPACE_BEGIN" "JPH_NAMESPACE_BEGIN
 extern thread_local const Body *physika_cast;
 static thread_local Vec3 physika_ccd_impulse;
 void physika_candidate(ContactListener *, const Body &, SubShapeID);
-void physika_resolved(ContactListener *, const Body &, const Body &, SubShapeID, Vec3, Vec3, Vec3);"
+void physika_resolved(ContactListener *, const Body &, const Body &, SubShapeID, Vec3, Vec3, Vec3, Vec3, float);"
   "${candidate}" "{ physika_cast = &body;
     physika_candidate(GetContactListener(), body, manifold.mSubShapeID1);
     ${candidate} physika_cast = nullptr; }"
@@ -163,10 +186,12 @@ void physika_resolved(ContactListener *, const Body &, const Body &, SubShapeID,
     physika_ccd_impulse = -contact_constraint.GetTotalLambda() * inContactNormal;"
   "${slide_solve}" "${slide_solve}
     physika_ccd_impulse -= friction.GetTotalLambda() * friction_direction;"
-  "${resolve}" "${resolve}
+  "${resolve}" "float approach = GetContactListener() ?
+      (body1.GetPointVelocityCOM(r1_plus_u) - body2.GetPointVelocityCOM(r2)).Dot(ccd_body->mContactNormal) : 0;
+    ${resolve}
     if (GetContactListener())
       physika_resolved(GetContactListener(), body1, body2, ccd_body->mSubShapeID2,
-                       r1_plus_u, r2, physika_ccd_impulse);")
+                       r1_plus_u, r2, physika_ccd_impulse, ccd_body->mContactNormal, approach);")
 
 # Read converged reactions (including resting contacts and friction) before
 # the contact cache is recycled. The pre-solve callback only knows speeds.
@@ -213,19 +238,56 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-add_library(core STATIC core/read_scene.cpp core/geometry.cpp)
+add_library(core STATIC)
+target_sources(core PRIVATE tests/interfaces.cpp)
+target_sources(core PRIVATE core/table.cpp core/grid.cpp core/frame.cpp core/asset.cpp core/clock.cpp core/ids.cpp)
+add_executable(test_core tests/core.cpp)
+target_link_libraries(test_core PRIVATE core)
+enable_testing()
+add_test(NAME core COMMAND test_core)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# Private JSON dependency. Only core sees its headers.
+set(json_url "https://codeload.github.com/ibireme/yyjson/tar.gz/7871d321ff4cd8068c1f777c97975dc2fb640ab3")
+if(DEFINED ENV{PHYSIKA_DEPS})
+  set(json_url "$ENV{PHYSIKA_DEPS}/7871d321ff4cd8068c1f777c97975dc2fb640ab3.tar.gz")
+endif()
+FetchContent_Declare(yyjson URL "${json_url}"
+  URL_HASH SHA256=a3bc9626ec0ba8bcc0644cc5355b3cf6eeda3188caf72bd7caa0c305acc78e79
+  SOURCE_SUBDIR src)
+FetchContent_MakeAvailable(yyjson)
+add_subdirectory(core/vsim)
 
-add_library(rigid STATIC solvers/dust/solids.cpp solvers/rigid/chips.cpp solvers/fracture/glue.cpp solvers/rigid/fields.cpp solvers/rigid/solver.cpp solvers/rigid/bodies.cpp solvers/rigid/constraints.cpp)
+add_library(rigid STATIC solvers/rigid/checkpoint.cpp solvers/rigid/geometry.cpp solvers/dust/solids.cpp solvers/debris/chips.cpp solvers/fracture/glue.cpp solvers/rigid/fields.cpp solvers/rigid/solver.cpp solvers/rigid/bodies.cpp solvers/rigid/constraints.cpp)
 target_link_libraries(rigid PUBLIC core Jolt manifold)
 
-add_library(world STATIC world/world.cpp solvers/dust/cloud.cpp)
+add_library(world STATIC world/runtime.cpp world/rigid.cpp solvers/dust/cloud.cpp)
 target_link_libraries(world PUBLIC rigid)
-add_library(output STATIC output/transforms.cpp)
-target_link_libraries(output PUBLIC core)
+add_executable(test_world tests/world.cpp)
+target_link_libraries(test_world PRIVATE world)
+add_test(NAME world COMMAND test_world WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests/break.vsim")
 
 add_executable(physika_engine physika_engine.cpp)
-target_link_libraries(physika_engine PRIVATE world output)
+target_link_libraries(physika_engine PRIVATE physika_capi world vsim_json)
+if(WIN32)
+  target_link_libraries(physika_engine PRIVATE psapi)
+endif()
+
+# Identify the engine even in an exported tree without Git metadata.
+file(GLOB_RECURSE engine_inputs CONFIGURE_DEPENDS
+  capi/* core/* world/* solvers/* third_party/*)
+list(APPEND engine_inputs "${CMAKE_CURRENT_SOURCE_DIR}/physika_engine.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${engine_inputs})
+set(build_key "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_CXX_COMPILER_ID}/${CMAKE_CXX_COMPILER_VERSION}/${CMAKE_CXX_FLAGS}")
+foreach(input IN LISTS engine_inputs)
+  file(SHA256 "${input}" digest)
+  string(APPEND build_key "${digest}")
+endforeach()
+foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+  string(APPEND build_key "/${CMAKE_CXX_FLAGS_${config}}")
+endforeach()
+string(SHA256 build_hash "${build_key}/${CMAKE_OSX_ARCHITECTURES}/${CMAKE_GENERATOR_PLATFORM}")
+target_compile_definitions(core PRIVATE PHYSIKA_BUILD="${build_hash}-$<CONFIG>")
+target_compile_definitions(physika_engine PRIVATE PHYSIKA_BUILD="${build_hash}-$<CONFIG>")
 
 set(MANIFOLD_TEST OFF CACHE BOOL "" FORCE)
 set(MANIFOLD_CROSS_SECTION OFF CACHE BOOL "" FORCE)
@@ -238,16 +300,24 @@ FetchContent_Declare(manifold
   URL "${manifold_url}"
   URL_HASH SHA256=742d68ebb4fa88fb8ba3dea8de2094829730b2d246c7f4f4ad7eac3314ac6c5f)
 FetchContent_MakeAvailable(manifold)
-target_sources(physika_engine PRIVATE solvers/fracture/cut.cpp)
+target_sources(rigid PRIVATE solvers/fracture/cut.cpp solvers/rigid/impact.cpp)
 
 add_library(physika_capi STATIC capi/physika.cpp)
 target_link_libraries(physika_capi PRIVATE world)
 target_include_directories(physika_capi PUBLIC capi)
-add_executable(test_capi EXCLUDE_FROM_ALL tests/capi.cpp)
+add_executable(test_capi tests/capi.c)
+target_compile_features(test_capi PRIVATE c_std_11)
 target_link_libraries(test_capi PRIVATE physika_capi)
+add_test(NAME capi COMMAND test_capi WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests/break.vsim")
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME cli COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cli.py" $<TARGET_FILE:physika_engine>)
+  set_tests_properties(cli PROPERTIES TIMEOUT 60)
+endif()
 
 # Keep multiply and add separate throughout scene processing and replay.
-foreach(target core rigid world output physika_engine physika_capi Jolt manifold)
+foreach(target core rigid world physika_engine physika_capi Jolt manifold)
   if(MSVC)
     target_compile_options(${target} PRIVATE /fp:strict)
   else()

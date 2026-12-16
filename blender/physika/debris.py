@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Store sparse chip trajectories in the blend. Only the visible samples instance geometry."""
-from contextlib import contextmanager
+"""Stream chip motion through native PC2 mesh caches and instance the visible chips."""
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+import shutil
+import struct
+import tempfile
 from uuid import uuid4
 
 import bpy
@@ -14,34 +18,109 @@ def generated(scene):
     return (o for o in scene.objects if o.type == 'MESH' and o.get("physika_debris_cache"))
 
 
-# Each point retains 44 bytes. Budget another 12 for one contiguous
-# foreach_set vector and headroom for mesh storage and bounded input chunks.
-INSTALL_LIMIT = 704 << 20
 CACHE = "physika_debris_data"
+KINDS = ("Aggregate", "Splinters", "Glass")
 
 
-def chunks(path):
-    with path.open("rb") as stream:
-        while len(rows := np.fromfile(stream, '<f4', count=65536 * 12)):
-            yield rows.reshape(-1, 12)
+class Tracks:
+    """Two vertices per chip. The second half carries XYZ Euler angles."""
+    def __init__(self, size, start, end, file):
+        self.start = start
+        self.file = file
+        file.write(struct.pack("<12siiffi", b"POINTCACHE2", 1, 2 * size, 0, 1, end - start + 1))
+        self.pose = np.zeros((2, size, 3), np.float32)
+        self.extent = np.zeros((2 * size, 3), np.float32)
+        self.birth = np.full(2 * size, end + 1, np.float32)
+        self.live = np.empty(0, np.int32)
+        self.used = 0
+
+    def append(self, frame, positions, angles, scale, live):
+        # Solver::chips compacts survivors in order, then appends births.
+        # Retired slots keep their last transform and are never reused.
+        n = len(positions) - len(self.live)
+        if n < 0 or self.used + n > self.pose.shape[1]:
+            raise ValueError("Inconsistent debris tracks")
+        if n:
+            slots = np.arange(self.used, self.used + n, dtype=np.int32)
+            self.extent[slots] = scale[-n:]
+            self.birth[slots] = frame
+            self.live = np.concatenate((self.live, slots))
+            self.used += n
+        self.pose[0, self.live] = positions
+        self.pose[1, self.live] = angles
+        self.live = self.live[live]
+        self.file.write(memoryview(self.pose).cast("B"))
 
 
-def setup(obj, preset, path, count, owned):
-    def column(start, size):
-        values = np.empty((count, size), dtype=np.float32)
-        offset = 0
-        for rows in chunks(path):
-            part = rows[rows[:, 11] == preset, start:start + size]
-            values[offset:offset + len(part)] = part
-            offset += len(part)
-        if offset != count:
-            raise ValueError("Debris sample count changed during installation")
-        return values.ravel()
+def samples(reader, k, end):
+    n = reader.index(k)["tables"]["debris"]["count"]
 
+    def column(name, dtype):
+        return np.frombuffer(reader.column(k, "debris", name), dtype).reshape(n)
+
+    material = column("material", "<u4")
+    # Settled samples remain visible if the take is later extended.
+    until = column("rigid.last", "<i8")
+    until = np.where(until == np.iinfo(np.int64).max, end, until)
+    if (np.any(material > 2) or np.any(column("rigid.first", "<i8") != k)
+            or np.any((until != k) & (until != end))):
+        raise ValueError("Invalid debris samples")
+    return material, until
+
+
+def sequence(reader, count, first, last, folder):
+    # Every chip has exactly one terminal sample, even when it never sleeps.
+    sizes = [0] * 3
+    starts = [last] * 3
+    total = 0
+    for k in range(last - first + 1):
+        material, until = samples(reader, k, last - first)
+        total += len(material)
+        for i in range(3):
+            matches = material == i
+            if matches.any():
+                starts[i] = min(starts[i], first + k)
+                sizes[i] += int(np.count_nonzero(matches & (until == last - first)))
+    if total != count or not sum(sizes) or any(not sizes[i] and starts[i] < last for i in range(3)):
+        raise ValueError("Incomplete debris tracks")
+    required = sum(32 + 24 * n * (last - start + 1) for n, start in zip(sizes, starts) if n)
+    if required > shutil.disk_usage(folder).free:
+        raise Error("bake", "disk", "Insufficient space for debris playback",
+                    "Free disk space or reduce debris amount.", estimate={"bytes": required})
+    with ExitStack() as stack:
+        tracks = {i: Tracks(n, starts[i], last, stack.enter_context((folder / (KINDS[i] + ".pc2")).open("wb")))
+                  for i, n in enumerate(sizes) if n}
+        for k in range(min(starts) - first, last - first + 1):
+            material, until = samples(reader, k, last - first)
+            vectors = [np.frombuffer(reader.column(k, "debris", name), "<f4").reshape(len(material), 3)
+                       for name in ("P", "rigid.euler", "scale")]
+            if not all(np.isfinite(v).all() for v in vectors):
+                raise ValueError("Invalid debris transform")
+            for i, track in tracks.items():
+                if first + k >= track.start:
+                    mask = material == i
+                    track.append(first + k, *(v[mask] for v in vectors), until[mask] == k)
+        for track in tracks.values():
+            # The Blender mesh only needs the static attributes from here on.
+            del track.pose, track.live
+            expected = 32 + 24 * track.used * (last - track.start + 1)
+            track.file.flush()
+            if Path(track.file.name).stat().st_size != expected:
+                raise OSError("Incomplete debris cache")
+        return tracks
+
+
+def setup(obj, preset, track, last, base, owned):
     mesh = obj.data
-    mesh.vertices.add(count)
-    mesh.vertices.foreach_set("co", column(0, 3))
+    count = track.used
+    mesh.vertices.add(2 * count)
     mesh.update()
+    mesh.attributes.new("birth", 'FLOAT', 'POINT').data.foreach_set("value", track.birth)
+    mesh.attributes.new("extent", 'FLOAT_VECTOR', 'POINT').data.foreach_set("vector", track.extent.ravel())
+    cache = obj.modifiers.new("Chip motion", 'MESH_CACHE')
+    cache.cache_format = 'PC2'
+    cache.frame_start = track.start
+    cache.filepath = bpy.path.relpath(track.file.name, start=str(base))
     mat = bpy.data.materials.new(obj.name)
     owned["material"] = mat
     mesh.materials.append(mat)
@@ -68,34 +147,38 @@ def setup(obj, preset, path, count, owned):
 
     link = tree.links.new
 
-    def attribute(name, start, size, x, y):
-        kind = 'FLOAT_VECTOR' if size == 3 else 'FLOAT'
-        attr = mesh.attributes.new(name, kind, 'POINT')
-        attr.data.foreach_set("vector" if size == 3 else "value", column(start, size))
+    def attribute(name, kind, x, y):
         read = node('GeometryNodeInputNamedAttribute', x, y)
         read.data_type = kind
         read.inputs["Name"].default_value = name
         return read.outputs["Attribute"]
 
-    # One sample per moving frame. A resting sample spans the remaining frames.
     time = node('GeometryNodeInputSceneTime', -1040, 0)
-    rounded = node('ShaderNodeMath', -840, 0)
-    rounded.operation = 'ROUND'
-    link(time.outputs["Frame"], rounded.inputs[0])
     both = node('FunctionNodeBooleanMath', -390, 50)
     both.operation = 'AND'
-    for i, op in enumerate(('GREATER_EQUAL', 'LESS_EQUAL')):
+    for i, op in enumerate(('GREATER_EQUAL', 'LESS_THAN')):
         compare = node('FunctionNodeCompare', -600, 160 - 240*i)
         compare.data_type = 'FLOAT'
         compare.operation = op
-        link(rounded.outputs[0], compare.inputs[0])
-        link(attribute(("first", "last")[i], 9+i, 1, -840, 210 - 430*i), compare.inputs[1])
+        link(time.outputs["Frame"], compare.inputs[0])
+        if i:
+            compare.inputs[1].default_value = last + 1
+        else:
+            link(attribute("birth", 'FLOAT', -840, 210), compare.inputs[1])
         link(compare.outputs[0], both.inputs[i])
+    index = node('FunctionNodeIntegerMath', -390, -250)
+    index.operation = 'ADD'
+    index.inputs[1].default_value = count
+    link(node('GeometryNodeInputIndex', -620, -300).outputs[0], index.inputs[0])
+    rotation = node('GeometryNodeFieldAtIndex', -100, -100)
+    rotation.data_type = 'FLOAT_VECTOR'
+    link(index.outputs[0], rotation.inputs["Index"])
+    link(node('GeometryNodeInputPosition', -390, -470).outputs[0], rotation.inputs["Value"])
     instance = node('GeometryNodeInstanceOnPoints', 290, 350)
     link(node('NodeGroupInput', -390, 350).outputs[0], instance.inputs["Points"])
     link(both.outputs[0], instance.inputs["Selection"])
-    link(attribute("tumble", 3, 3, 40, -100), instance.inputs["Rotation"])
-    link(attribute("extent", 6, 3, 40, -310), instance.inputs["Scale"])
+    link(rotation.outputs["Value"], instance.inputs["Rotation"])
+    link(attribute("extent", 'FLOAT_VECTOR', -100, -380), instance.inputs["Scale"])
 
     # Distort the prototype once, before instancing, to break the symmetry of the facets.
     if preset == 0:
@@ -179,44 +262,51 @@ def detached(scene, links):
     dust.cleanup(retire, links, old)
 
 
+def create_objects(scene, reader, count, first, last, folder, base, created):
+    try:
+        tracks = sequence(reader, count, first, last, folder)
+        scene[CACHE] = {}
+        for i, track in tracks.items():
+            kind = KINDS[i]
+            name = "Physika " + kind
+            mesh = bpy.data.meshes.new(name)
+            scene[CACHE][kind] = {"mesh": mesh}
+            obj = bpy.data.objects.new(name, mesh)
+            created.append(obj)
+            obj["physika_debris_cache"] = True
+            obj["physika_material"] = PLAYBACK[i]
+            setup(obj, i, track, last, base, scene[CACHE][kind])
+            # A linked copy may survive Clear in the original scene.
+            for field, block in scene[CACHE][kind].items():
+                obj["physika_chip_" + field] = block
+            scene.collection.objects.link(obj)
+            del track.extent, track.birth
+    except MemoryError as exc:
+        raise Error("debris", "memory", "Out of memory installing debris playback",
+                    "Reduce debris amount or run with more memory.", path="amount") from exc
+
+
 @contextmanager
-def install(scene, path, count):
+def install(scene, reader, count, first, last, destination=None, previous=None):
     created = []
-    with detached(scene, dust.cached(scene, generated)):
+    folders = []
+    if previous is None:
+        previous = dust.cached(scene, generated)
+    with detached(scene, previous):
         try:
             if type(count) is not int or count < 0:
                 raise ValueError("Invalid debris sample count")
             if count:
-                if path.stat().st_size != count * 48:
-                    raise ValueError("Unexpected debris cache size")
-                if count * 64 + (8 << 20) > INSTALL_LIMIT:
-                    raise Error("debris", "memory", "Debris installation exceeds 704 MiB, reduce amount or frame count",
-                                "Reduce amount or frame count.", path="amount", estimate={"bytes": count * 64 + (8 << 20)})
-                counts = [0, 0, 0]
-                for rows in chunks(path):
-                    if not np.isfinite(rows).all():
-                        raise ValueError("Invalid debris samples")
-                    for i in range(3):
-                        counts[i] += int(np.count_nonzero(rows[:, 11] == i))
-                if sum(counts) != count:
-                    raise ValueError("Invalid debris material")
-                scene[CACHE] = {}
-                for i, kind in enumerate(("Aggregate", "Splinters", "Glass")):
-                    if counts[i]:
-                        name = "Physika " + kind
-                        mesh = bpy.data.meshes.new(name)
-                        scene[CACHE][kind] = {"mesh": mesh}
-                        obj = bpy.data.objects.new(name, mesh)
-                        created.append(obj)
-                        obj["physika_debris_cache"] = True
-                        obj["physika_material"] = PLAYBACK[i]
-                        setup(obj, i, path, counts[i], scene[CACHE][kind])
-                        # A linked copy may survive Clear in the original scene.
-                        for field, block in scene[CACHE][kind].items():
-                            obj["physika_chip_" + field] = block
-                        scene.collection.objects.link(obj)
-            yield
+                source = Path(bpy.data.filepath)
+                parent = (destination or source).parent
+                folder = Path(tempfile.mkdtemp(prefix="physika_debris_", dir=parent))
+                folders.append(folder)
+                base = source.parent if source.drive == folder.drive else parent
+                create_objects(scene, reader, count, first, last, folder, base, created)
+            yield folders.clear
         except BaseException:
+            for folder in folders:
+                dust.cleanup(shutil.rmtree, folder)
             for obj in created:
                 bpy.data.objects.remove(obj, do_unlink=True)
             dust.cleanup(retire, [], detach_data(scene))

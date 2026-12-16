@@ -6,7 +6,7 @@ Sixteen rosettes branch from 512 starters into 145,408 falling tiles.
 
 At frame 70, **145,408** tiles in Physika and **145,380** in Blender had tilted at least 64°. Both reached 145,408 at frame 80.
 
-Benchmarked with a pre-release build of 0.1.0 on Blender 5.2.1, AMD EPYC 9B14, shared Linux x64 host. Physika took **3 min 18 s** vs **49 min 4 s** for Blender (14.9×). [Benchmark and settings](../../docs/benchmarks.md#domino-field).
+Benchmarked with the 0.2.0 exporter on Blender 5.2.1, AMD EPYC 9B14, shared Linux x64 host. Physika took **2 min 14 s** vs **49 min 4 s** for Blender (21.9×). [Benchmark and settings](../../docs/benchmarks.md#domino-field).
 
 The filmed run used an earlier development build that ignored the authored zero margins. 0.1.0 honors them. The macro, rising and overhead passes replay different parts of the same 80-frame cache.
 

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "cloud.h"
+#include "dispersion.h"
+#include "core/philox.h"
+#include "core/intent.h"
 #include "core/effects.h"
 #include <algorithm>
 #include <cmath>
@@ -35,7 +38,7 @@ static void splat(Tree &tree, Tiles &grid, XYZ p, float h, float density) {
   float w[3][4];
   for (int i = 0; i < 3; ++i) {
     float x = p[i] / h;
-    if (!(std::abs(x) < 1e9f)) throw std::runtime_error("dust outside grid coordinate range, move emitters within one billion voxel widths of the origin");
+    if (!(std::abs(x) < 1e9f)) throw core::Error("smoke.coordinates","Dust outside grid coordinate range.","Move emitters within one billion voxel widths of the origin.");
     start[i] = int(std::floor(x)) - 1;
     float t = x - std::floor(x), sum = 0;
     for (int j = 0; j < 4; ++j) {
@@ -55,8 +58,12 @@ static void splat(Tree &tree, Tiles &grid, XYZ p, float h, float density) {
       for (int k = 0, ke; k < 4; k = ke) {
         int z = (start[2]+k) & ~7;
         ke = std::min(4, z+8-start[2]);
-        auto [it, inserted] = grid.try_emplace(Origin{x,y,z});
-        if (inserted) tree.leaf(it->first);
+        Origin key{x,y,z};
+        auto it = grid.lower_bound(key);
+        if (it == grid.end() || it->first != key) {
+          tree.leaf(key);
+          it = grid.try_emplace(it, key);
+        }
         auto &tile = it->second;
         for (int a = i; a < ie; ++a)
           for (int b = j; b < je; ++b) {
@@ -70,20 +77,18 @@ static void splat(Tree &tree, Tiles &grid, XYZ p, float h, float density) {
   }
 }
 
-Tiles Cloud::frame(const Settings &s, const Dust &d, std::vector<Event> events, const Solids &solids, int threads, Tree &tree) {
+Tiles Cloud::frame(const Settings &s, const Dust &d, std::vector<Event> events, const Solids &solids, int threads, uint32_t tick, Tree &tree) {
 
   const auto &m = effects::smoke_profiles[effects::smoke_material(d.material)];
-  float dt = s.time_scale / s.fps;
+  float dt = s.time_scale;
   if (d.amount == 0) return {};
+  Dispersion basis(s.gravity);
   time += dt;
   particles.erase(std::remove_if(particles.begin(), particles.end(), [&](Particle &p) {
     p.age += dt;
     return p.age >= 5*m.life;
   }), particles.end());
-  prepare(events);
-  // MT19937 specifies its words, but C++ distributions vary by library.
-  auto uniform = [&] { return float(rng() >> 8) * 0x1p-24f; };
-  auto noise = [&] {
+  auto noise = [](core::Draws &uniform) {
     // Twelve centred uniforms approximate a unit normal.
     float value = -6;
     for (int i = 0; i < 12; ++i) value += uniform();
@@ -91,7 +96,10 @@ Tiles Cloud::frame(const Settings &s, const Dust &d, std::vector<Event> events, 
   };
   for (const auto &e : events) {
     float count = 80 * e.yield;
-    int n = int(count + uniform());
+    auto draws = [&](uint32_t particle) {
+      return core::Draws(s.seed ^ d.random_key, 0, tick, e.ordinal, particle);
+    };
+    int n = int(count + draws(0)());
     float kick = std::min(5.f, 1.1f + .24f * e.speed);
     for (int k = 0; k < n; ++k) {
       if (particles.size() == particles.capacity()) {
@@ -104,13 +112,15 @@ Tiles Cloud::frame(const Settings &s, const Dust &d, std::vector<Event> events, 
         particles.reserve(next);
         tree.budget.add(allocated() - previous);
       }
+      auto uniform = draws(k + 1);
       XYZ source = e.rim.empty() ? e.position : e.rim[size_t(uniform()*e.rim.size())];
       Particle p{source, e.velocity, 0, d.amount*m.area/80, m.fall * (.5f + uniform()), e.birth};
+      auto dispersion = basis.world({noise(uniform), noise(uniform), noise(uniform)});
       for (int i = 0; i < 3; ++i) {
         // Start exactly at the source so the first sweep covers all dispersion.
-        p.v[i] = std::clamp(p.v[i], -18.f, 18.f) + kick * noise();
+        p.v[i] = std::clamp(p.v[i], -18.f, 18.f) + kick * dispersion[i];
+        p.v[i] += basis.lift[i] * (.65f * kick);
       }
-      p.v[2] += .65f * kick;
       particles.push_back(p);
     }
   }
@@ -124,12 +134,15 @@ Tiles Cloud::frame(const Settings &s, const Dust &d, std::vector<Event> events, 
       // towards the local air velocity plus the gravitational terminal slip.
       float step = dt * (1-p.birth);
       float travel = -.27f * float(decay_delta(step / .27f));
-      XYZ old = p.p;
+      XYZ old = p.p, local = basis.local(old), shear;
       for (int i = 0; i < 3; ++i) {
-        float a = old[(i+1)%3], b = old[(i+2)%3];
-        float eddy = .65f*wave(2*a + .8f*time + i) + .45f*wave((3*b - time) + 1.5707963267948966)
+        float a = local[(i+1)%3], b = local[(i+2)%3];
+        shear[i] = .65f*wave(2*a + .8f*time + i) + .45f*wave((3*b - time) + 1.5707963267948966)
                      + .32f*wave(7*a - 5*b + 2*time);
-        float target = d.turbulence * eddy + s.gravity[i] * (p.settling / 9.81f);
+      }
+      auto eddy = basis.world(shear);
+      for (int i = 0; i < 3; ++i) {
+        float target = d.turbulence * eddy[i] + s.gravity[i] * (p.settling / 9.81f);
         p.p[i] += target*step + (p.v[i]-target)*travel;
         p.v[i] += (target-p.v[i]) * (travel/.27f);
       }
