@@ -208,7 +208,7 @@ enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**
 
 ## Roadmap
 
-Physika 0.2.0 simulates fracture dust on the CPU. GPU smoke, fire, liquids, cloth, soft bodies, sand, snow and mud are future work.
+Physika 0.2.1 simulates fracture dust on the CPU. GPU smoke, fire, liquids, cloth, soft bodies, sand, snow and mud are future work.
 
 ## Licence
 

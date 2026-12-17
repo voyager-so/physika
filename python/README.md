@@ -59,9 +59,9 @@ The wheel build includes a fresh extension ZIP. Linux needs readelf for the glib
 
 ```sh
 uv build --wheel python --out-dir dist
-uv tool install dist/physika-0.2.0-*.whl
+uv tool install dist/physika-0.2.1-*.whl
 physika install-blender
 ```
 
 Test a built wheel from the repository root with
-`uv run --isolated --no-project --with dist/physika-0.2.0-*.whl python python/test_cli.py`.
+`uv run --isolated --no-project --with dist/physika-0.2.1-*.whl python python/test_cli.py`.

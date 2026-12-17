@@ -1,4 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import sys
+
+
+def _start_fresh(namespace):
+    """Enabling an add-on whose package is still imported, such as an earlier version disabled in this
+    session (0.1.0 included), makes Blender reload only this file in place. Python would then hand back the
+    earlier version's submodules and keep its names here, so start from what a fresh import has."""
+    for name in [name for name in namespace if not name.startswith("__") and name not in {"sys", "_start_fresh"}]:
+        del namespace[name]
+    for name in [name for name in sys.modules if name.startswith(namespace["__name__"] + ".")]:
+        del sys.modules[name]
+
+
+_start_fresh(globals())
+del _start_fresh
+
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno

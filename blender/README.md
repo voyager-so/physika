@@ -1,4 +1,4 @@
-# Physika 0.2.0
+# Physika 0.2.1
 
 [Install](../README.md#install) · [CLI](../python/README.md) · [Agent API](../skills/physika/SKILL.md) · [Engine format](../engine/README.md)
 
@@ -8,7 +8,7 @@ Blender 4.5+. Extension GPL-3.0-or-later. Engine MIT OR Apache-2.0 with Jolt 5.7
 
 Most users [install from PyPI](../README.md#install). To build the extension yourself, use Python 3.10+ (install `tomli==2.2.1` on 3.10), CMake, Ninja and C++17. Set `BLENDER` if Blender is outside Applications on macOS or off PATH elsewhere.
 On Windows use an x64 Visual Studio developer shell. Run `python3 blender/build.py` from the repository root.
-It fetches dependencies and packages the host engine in `dist/physika-0.2.0.zip`.
+It fetches dependencies and packages the host engine in `dist/physika-0.2.1.zip`.
 Select the ZIP in Preferences → Add-ons → menu → Install from Disk and enable Physika.
 
 ## Use
@@ -294,7 +294,7 @@ Use a fresh profile because the POSIX test changes executable permissions. From 
 
 ```sh
 export BLENDER_USER_RESOURCES="$(mktemp -d)"
-"$BLENDER" --command extension install-file -r user_default -e "$PWD/dist/physika-0.2.0.zip"
+"$BLENDER" --command extension install-file -r user_default -e "$PWD/dist/physika-0.2.1.zip"
 "$BLENDER" -b --python-exit-code 1 --python blender/test_headless.py
 ```
 
