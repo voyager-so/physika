@@ -1,0 +1,112 @@
+name: Publish to PyPI
+run-name: PyPI ${{ inputs.tag }} (SHA256SUMS ${{ inputs.manifest_sha256 }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (vX.Y.Z)
+        type: string
+        required: true
+      manifest_sha256:
+        description: SHA-256 of SHA256SUMS from the approved release receipt
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'voyager-so/physika' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/physika/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download published wheels and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::Dispatch on the matching vX.Y.Z tag."
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft |
+            jq -e --arg tag "$TAG" '.isDraft == false and .tagName == $tag'
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets \
+            --pattern SHA256SUMS --pattern '*.whl'
+
+      - name: Verify the receipt and each platform wheel
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import urllib.error
+          import urllib.request
+
+          assets = Path("assets")
+          manifest = (assets / "SHA256SUMS").read_bytes()
+          if hashlib.sha256(manifest).hexdigest() != os.environ["MANIFEST_SHA256"]:
+              raise SystemExit("SHA256SUMS differs from the approved receipt")
+
+          wheels = {}
+          for line in manifest.decode().splitlines():
+              digest, name = line.split("  ", 1)
+              if name.endswith(".whl"):
+                  if name in wheels:
+                      raise SystemExit(f"Duplicate wheel: {name}")
+                  wheels[name] = digest
+
+          version = os.environ["GITHUB_REF_NAME"][1:]
+          prefix = f"physika-{version}-py3-none-"
+          platforms = ("macosx_13_0_arm64", "manylinux_2_[0-9]+_x86_64", "win_amd64")
+          if len(wheels) != len(platforms) or {p.name for p in assets.glob("*.whl")} != wheels.keys():
+              raise SystemExit("Expected exactly the three listed wheels")
+
+          for platform in platforms:
+              pattern = re.escape(prefix) + platform + r"\.whl"
+              name, = (n for n in wheels if re.fullmatch(pattern, n))
+              wheel = assets / name
+              if hashlib.sha256(wheel.read_bytes()).hexdigest() != wheels[name]:
+                  raise SystemExit(f"Checksum mismatch: {name}")
+
+          # A previous run may have published only some of the approved wheels.
+          url = f"https://pypi.org/pypi/physika/{version}/json"
+          pending = wheels.copy()
+          try:
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  for file in json.load(response)["urls"]:
+                      name = file["filename"]
+                      if name not in pending or file["digests"]["sha256"] != pending.pop(name):
+                          raise SystemExit(f"Unexpected PyPI file: {name}")
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+
+          if pending:
+              dest = Path("dist")
+              dest.mkdir()
+              for name in pending:
+                  (assets / name).rename(dest / name)
+          else:
+              print("All three verified wheels are already on PyPI.")
+
+      - name: Publish verified wheels with attestations
+        if: hashFiles('dist/*.whl') != ''
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true

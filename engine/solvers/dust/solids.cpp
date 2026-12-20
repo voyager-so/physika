@@ -82,14 +82,13 @@ struct Solids::Data {
   std::vector<Child> children;
   std::vector<size_t> order;
   std::vector<Node> tree;
-  int intervals = 1, recorded = 0, offset = 0;
+  int offset = 0;
 
-  struct Departure { const Body *body; Vec3 point; };
   struct Contact {
     float fraction = 1;
     Vec3 point, normal;
   };
-  const Body *cast(Vec3 a, Vec3 b, int interval, float time, const Departure *departures, int count,
+  const Body *cast(Vec3 a, Vec3 b,
                    const std::function<bool(size_t)> &accept, Contact &contact) const {
     auto &[fraction, point, normal] = contact;
     AABox path(Vec3::sMin(a,b), Vec3::sMax(a,b));
@@ -104,44 +103,25 @@ struct Solids::Data {
       if (++i != node.next) continue;
       auto &body = bodies[node.body];
       auto &source = sources[body.owner];
-      if (interval + offset < source.begin || interval + offset >= source.end) continue;
+      if (offset < source.begin || offset >= source.end) continue;
       if (accept && !accept(body.owner)) continue;
       auto local = [](const Mat44 &pose, Vec3 p) {
         return pose.Multiply3x3Transposed(p-pose.GetTranslation());
       };
-      int steps = body.intermediate.empty() ? 1 : (int(body.intermediate.size())+1) / intervals;
-      int first = std::min(int(time*steps), steps-1);
-      auto pose = [&](int k) -> const Mat44 & {
-        return body.at(body.intermediate.empty() ? k : interval*steps+k);
-      };
-      Vec3 start_local = lerp(local(pose(first), a), local(pose(first+1), a), time*steps-first);
-      // Keep each resolved exit at this instant. Overlapping solids
-      // can share an exit, while new obstacles need the entire sweep.
-      for (int j = count-1; j >= 0; --j)
-        if (departures[j].body == &body) {
-          // The constrained remainder slides in this contact frame.
-          // Sampling the original world line would start inside again.
-          start_local = departures[j].point;
-          first = steps-1;
-          break;
-        }
+      int steps = int(body.intermediate.size()) + 1;
+      Vec3 start_local = local(body.from, a);
       float begin = 0;
-      for (int k = first; k < steps && begin <= fraction; ++k) {
-        float finish = k+1 == steps ? 1 : (float(k+1)/steps-time)/(1-time);
-        Vec3 target = local(pose(k+1), k+1 == steps ? b : lerp(a,b,finish));
+      for (int k = 0; k < steps && begin <= fraction; ++k) {
+        float finish = float(k+1)/steps;
+        Vec3 target = local(body.at(k+1), k+1 == steps ? b : lerp(a,b,finish));
         RayCast ray(start_local, target-start_local);
         RayCastResult hit;
-        bool found;
-        if (departures) {
-          found = body.shape->CastRay(ray, {}, hit);
-        } else {
-          Crossing crossing;
-          RayCastSettings settings;
-          settings.mTreatConvexAsSolid = false;
-          body.shape->CastRay(ray, settings, {}, crossing);
-          found = crossing.HadHit();
-          if (found) hit = crossing.mHit;
-        }
+        Crossing crossing;
+        RayCastSettings settings;
+        settings.mTreatConvexAsSolid = false;
+        body.shape->CastRay(ray, settings, {}, crossing);
+        bool found = crossing.HadHit();
+        if (found) hit = crossing.mHit;
         if (!found) {
           start_local = target;
           begin = finish;
@@ -288,27 +268,12 @@ void Solids::Data::append(const Source &source) {
   visit(visit, shape, Mat44::sIdentity());
 }
 
-// The previous sweep is consumed before the next substep. Delay allocating
-// a trajectory until the surface moves, then restore the stationary prefix
-// so changes of speed and reversals retain their exact timing.
-void Solids::record(const Frame &poses) {
-  for (auto &[id, t] : poses) {
-    auto &b = data->bodies[data->roots[id]];
-    if (!data->recorded) b.intermediate.clear();
-    auto pose = transform(b.shape, t.data(), t.data()+3);
-    if (b.intermediate.empty()) {
-      if (pose == b.to)
-        continue;
-      b.intermediate.resize(data->recorded, b.to);
-    }
-    b.intermediate.push_back(pose);
-  }
-  ++data->recorded;
+Vec3 Solids::center(size_t id) const {
+  return data->bodies[data->roots[id]].to.GetTranslation();
 }
 
 void Solids::update(const Frame &poses, const Frame &animated, bool first, int offset) {
   data->offset = offset;
-  data->intervals = 1;
   if (data->changed) {
     // Rebuild leaves once for the whole batch. Rebase the previous
     // endpoint and this frame's samples to the new local centre of mass.
@@ -324,42 +289,28 @@ void Solids::update(const Frame &poses, const Frame &animated, bool first, int o
       Vec3 delta = source.shape->GetCenterOfMass() - old.shape->GetCenterOfMass();
       source.pose = old.to.PreTranslated(delta);
       data->append(source);
-      if (data->recorded) {
-        auto &path = data->bodies[data->roots.back()].intermediate;
-        path = std::move(old.intermediate);
-        if (delta != Vec3::sZero())
-          for (auto &pose : path) pose = pose.PreTranslated(delta);
-      }
     }
     data->changed = false;
   }
   for (auto &b : data->bodies) b.from = b.to;
-  if (!data->recorded)
-    for (size_t i : data->roots) data->bodies[i].intermediate.clear();
+  for (size_t i : data->roots) data->bodies[i].intermediate.clear();
   for (auto *frame : {&poses, &animated})
     for (auto &[id, t] : *frame) {
       auto &b = data->bodies[data->roots[id]];
       b.to = transform(b.shape, t.data(), t.data()+3);
     }
   if (!data->retired.empty()) {
-    data->intervals = data->recorded + 1;
     for (auto id : data->retired) {
-      if (offset + data->intervals < data->sources[id].end) continue;
+      if (offset + 1 < data->sources[id].end) continue;
       auto &b = data->bodies[data->roots[id]];
       b.to = data->sources[id].pose;
-      if (!b.intermediate.empty()) b.intermediate.resize(data->recorded, b.to);
     }
   }
   for (size_t i : data->roots) {
     auto &b = data->bodies[i];
     if (first) b.from = b.to;
-    if (data->recorded && (b.from != b.to || !b.intermediate.empty())) {
-      b.intermediate.resize(data->recorded, b.from);
-      data->intervals = data->recorded + 1;
-    }
     b.sample();
   }
-  data->recorded = 0;
   for (auto &child : data->children) {
     auto &parent = data->bodies[child.parent], &leaf = data->bodies[child.index];
     leaf.to = parent.to * child.local;
@@ -401,55 +352,9 @@ void Solids::visit_bounds(const AABox &path, const std::function<void(const AABo
 bool Solids::crossing(const Vec3 &from, const Vec3 &to, Hit &hit,
                       const std::function<bool(size_t)> &accept) const {
   Data::Contact contact;
-  auto *body = data->cast(from, to, 0, 0, nullptr, 0, accept, contact);
+  auto *body = data->cast(from, to, accept, contact);
   if (!body) return false;
   hit = {body->owner, contact.fraction, body->to * contact.point, body->to.Multiply3x3(contact.normal)};
-  return true;
-}
-
-bool Solids::move(XYZ start, XYZ &end, XYZ &velocity, float dt, float time) const {
-  if (dt == 0 || time >= 1) return true;
-  Vec3 a(start[0],start[1],start[2]), b(end[0],end[1],end[2]);
-  Vec3 v(velocity[0],velocity[1],velocity[2]);
-  // Air integration supplies one frame trajectory. Split that line at
-  // rigid samples, changing the remainder only after an actual contact.
-  int steps = data->intervals;
-  Vec3 target = b;
-  float elapsed = time * steps;
-  for (int k = std::min(int(elapsed), steps-1); k < steps; ++k) {
-    time = std::max(0.f, elapsed-k);
-    b = k+1 == steps ? target : lerp(a, target, (1-time)/(steps-k-time));
-    Vec3 remaining = target - b;
-    constexpr int max_contacts = 4;
-    Data::Departure departures[max_contacts];
-    int count = 0;
-    for (int contact = 0; contact <= max_contacts; ++contact) {
-      Data::Contact hit;
-      auto *solid = data->cast(a, b, k, time, departures, count, {}, hit);
-      if (!solid) break;
-      if (contact == max_contacts) return false;
-      auto &[fraction, point, normal] = hit;
-      int stride = (int(solid->intermediate.size())+1) / steps;
-      auto &from = solid->at(k*stride), &to = solid->at((k+1)*stride);
-      Vec3 past = from * point, now = to * point;
-      Vec3 n = to.Multiply3x3(normal);
-      Vec3 travel = now - past;
-      v -= n * std::min(0.f, n.Dot(v - travel/(dt/steps)));
-      // Drag makes mean travel differ from terminal velocity. Project
-      // each independently, preserving the tangential air displacement.
-      int end_interval = std::min(steps, data->sources[solid->owner].end);
-      remaining -= n * std::min(0.f, n.Dot(remaining - travel * float(end_interval-k-1)));
-      a = lerp(a, b, fraction);
-      b += n * std::max(0.f, skin - n.Dot(b-now));
-      time += (1-time)*fraction;
-      if (fraction > 0) count = 0;
-      departures[count++] = {solid, point + normal*skin};
-    }
-    if (count) target = b + remaining;
-    a = b;
-  }
-  end = {b.GetX(),b.GetY(),b.GetZ()};
-  velocity = {v.GetX(),v.GetY(),v.GetZ()};
   return true;
 }
 }

@@ -2,6 +2,7 @@
 from collections import deque
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -11,9 +12,16 @@ import subprocess
 import sys
 import tempfile
 
-from .schema import Error, help, inspect
+from .schema import HELP_TOPICS, Error, help, inspect
 
 HERE = Path(__file__).parent
+
+
+def finite_number(token):
+    number = float(token)
+    if not math.isfinite(number):
+        raise Error("inspect", "number", f"Non-finite number {token[:64]}.", "Use finite JSON numbers.")
+    return number
 
 
 def candidates(explicit):
@@ -85,6 +93,8 @@ def run(args, data):
             raise Error("bake", "output_exists", f"Output already exists: {target}",
                         "Choose another output or pass --overwrite.")
         paths = [source, target]
+        if args.cloth is not None:
+            paths.extend(["--cloth", args.cloth])
         if args.in_place or args.overwrite:
             paths.append("--overwrite")
 
@@ -100,7 +110,11 @@ def run(args, data):
                 if not args.json and line.strip():
                     print(line.rstrip(), flush=True)
             if proc.wait():
-                raise RuntimeError("\n".join(lines) or f"Blender exited with {proc.returncode}")
+                message = "\n".join(lines) or f"Blender exited with {proc.returncode}"
+                if proc.returncode < 0:
+                    raise Error("cli", "failed", message, "Blender terminated by signal. Run Blender -b in "
+                                "the same profile and check GPU access if it crashes during device detection.")
+                raise RuntimeError(message)
 
 
     if args.command == "install-blender":
@@ -128,30 +142,54 @@ class Parser(argparse.ArgumentParser):
 
 
 def main():
-    parser = Parser(description="Install and bake Physika rigid bodies.",
+    parser = Parser(description="Bake Blender scenes and export standalone Physika takes.",
         epilog="Example: physika bake pile.blend --json")
     commands = parser.add_subparsers(dest="command", required=True)
     parser.add_argument("--json", action="store_true", help="Print one JSON object")
     for name, description, example in [
-        ("help", "Describe a simulation module.", "smoke --json"),
+        ("export-vdb", "Export a take as OpenVDB sequences.", "take.vsim -o volumes"),
+        ("export", "Export a standalone bake. For Alembic or USD use Python take.export(path).", "shot.vsim --gltf shot.glb"),
+        ("help", "Describe a module or workflow. For standalone settings use physika.help(module).", "smoke --json"),
         ("inspect", "Read project intent and outputs without baking.", "pile.blend --json"),
         ("doctor", "Check Blender, extension and engine readiness.", "--json"),
         ("install-blender", "Install and enable the bundled extension.", "--blender /Applications/Blender.app"),
         ("preview", "Render CPU Cycles PNGs.", "pile.blend --frames 1,60,120 -o stills"),
-        ("bake", "Bake the active scene to SCENE.baked.blend by default.", "pile.blend -o result.blend")]:
+        ("bake", "Bake the active scene to SCENE.baked.blend by default. "
+                 "For existing Mantaflow domains run bpy.ops.physika.bake_gas() in Blender with the domain active.", "pile.blend -o result.blend")]:
         p = commands.add_parser(name, help=description, description=description,
                                 epilog=f"Example: physika {name} {example}")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                        help="Print one JSON object")
+        if name == "export":
+            p.add_argument("take", type=Path, metavar="TAKE.vsim")
+            output = p.add_mutually_exclusive_group(required=True)
+            output.add_argument("--gltf", type=Path, metavar="OUT.glb", help="Rigid animation only. Use --vat for cloth.")
+            output.add_argument("--flipbook", type=Path, metavar="DIR", help="Render a smoke or fire atlas")
+            options = p.add_argument_group("flipbook")
+            options.add_argument("--blender", metavar="PATH")
+            options.add_argument("--grid", default="8x8")
+            options.add_argument("--size", type=int, default=2048)
+            options.add_argument("--start", type=int, default=0)
+            options.add_argument("--frames", type=int)
+            options.add_argument("--stride", type=int, default=1)
+            options.add_argument("--crossfade", type=int, default=0)
+            for flag in ("loop", "depth", "temperature"):
+                options.add_argument("--" + flag, action="store_true")
+            output.add_argument("--vat", type=Path, metavar="OUT.vat", help="Rigid or cloth take, or cloth .npz, to VAT directory")
+            continue
         p.add_argument("--blender", help="Blender 4.5 or later executable or macOS .app", metavar="PATH")
+        if name == "export-vdb":
+            p.add_argument("take", type=Path)
+            p.add_argument("-o", "--output", required=True, type=Path)
         if name == "help":
-            p.add_argument("module")
+            p.add_argument("module", help=", ".join(HELP_TOPICS))
         if name in ("bake", "preview", "inspect"):
             p.add_argument("scene", type=Path, metavar="PROJECT" if name == "inspect" else "SCENE.blend")
         if name == "preview":
             p.add_argument("--frames", required=True, metavar="1,60,120")
             p.add_argument("-o", "--output", required=True, type=Path, metavar="DIR")
         if name == "bake":
+            p.add_argument("--cloth", metavar="OBJECT", help="Bake this mesh’s Blender Cloth modifier")
             p.add_argument("--overwrite", action="store_true", help="Replace an existing output file")
             group = p.add_mutually_exclusive_group()
             group.add_argument("-o", "--output", type=Path, metavar="OUT.blend", help="Destination file")
@@ -159,16 +197,40 @@ def main():
     args = parser.parse_args()
     data = dict(platform=platform.platform(), machine=platform.machine())
     try:
-        if args.command == "help":
+        if args.command == "export-vdb":
+            from physika import Take
+            data = dict(output=str(Take(args.take).export_vdb(args.output)))
+        elif args.command == "help":
             data = help(args.module)
+        elif args.command == "export":
+            from physika import Take
+
+            source = args.take.expanduser()
+            target = (args.gltf or args.vat or args.flipbook).expanduser()
+            suffix = ".glb" if args.gltf else ".vat"
+            if args.flipbook:
+                from physika.flipbook import export
+
+                opts = {k: getattr(args, k) for k in ("grid", "size", "start", "frames", "stride",
+                                                      "crossfade", "loop", "depth", "temperature")}
+                data["output"] = str(export(Take(source), target, discover(args.blender)[0], **opts))
+            elif target.suffix != suffix:
+                parser.error(f"Expected a {suffix} destination")
+            elif args.vat and source.suffix == ".npz":
+                from physika.vat import cloth
+
+                data["output"] = str(cloth(source, target))
+            else:
+                data["output"] = str(Take(source).export(target))
         elif args.command == "inspect" and (args.scene.suffix.lower() == ".vsim" or
                                            args.scene.name == "manifest.json" and
                                            (args.scene.expanduser().parent / "scene.json").is_file()):
-            import physika_vsim
+            from physika.take import inspect_take
             path = args.scene.expanduser()
-            data = physika_vsim.inspect(path.parent if path.name == "manifest.json" else path)
+            data = inspect_take(path.parent if path.name == "manifest.json" else path)
         elif args.command == "inspect" and args.scene.suffix.lower() == ".json":
-            data = inspect(json.loads(args.scene.expanduser().read_text(encoding="utf8")))
+            raw = args.scene.expanduser().read_text(encoding="utf8")
+            data = inspect(json.loads(raw, parse_constant=finite_number, parse_float=finite_number))
         else:
             run(args, data)
     except Exception as exc:

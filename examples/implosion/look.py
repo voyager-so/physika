@@ -26,7 +26,8 @@ s.cycles.volume_bounces = 0
 s.cycles.volume_step_rate = 2
 r.use_motion_blur = int(scale) > 40
 r.motion_blur_shutter = 0.36
-r.use_persistent_data = True
+# Reusing Cycles data across shutter samples makes stationary faces flash black.
+r.use_persistent_data = False
 s.view_settings.view_transform = "AgX"
 s.view_settings.look = "AgX - Medium High Contrast"
 s.world.use_nodes = True
@@ -42,12 +43,13 @@ nt.links.new(sky.outputs[0], mix.inputs[1])
 mix.inputs[2].default_value = (0.85, 1.02, 1.28, 1)
 nt.links.new(mix.outputs[0], bg.inputs[0])
 s.view_settings.exposure = 0.54
-for o in s.objects:
-    if o.type == "VOLUME":
-        node = next(n for n in o.data.materials[0].node_tree.nodes if n.type == "PRINCIPLED_VOLUME")
-        node.inputs["Density"].default_value = (
-            0.018 if shot == "pier" else (0.68 if shot == "street" else 0.29)
-        )
+# Long sightlines through the street plume need more contrast against
+# the sunlit rubble. Use the generated material's optical-depth control.
+for obj in s.objects:
+    if obj.type == "VOLUME" and obj.get("physika_kind") == "smoke":
+        for node in obj.data.materials[0].node_tree.nodes:
+            if node.type == "GROUP" and node.node_tree.get("physika_volume"):
+                node.inputs["Extinction"].default_value = 4
 if shot == "pier":
     b.ops.object.light_add(type="AREA", location=(9.7, -11, 2.7))
     light = b.context.object

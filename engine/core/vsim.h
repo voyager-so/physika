@@ -15,12 +15,16 @@ struct Generation {
   std::vector<Id> dense;
   std::optional<float> knot_h;
   std::vector<std::string> warnings;
+  Vec3 gravity{}; // resolved by rigid for downstream consumers of this interval
 };
 namespace vsim {
 using Catalog = std::map<Hash, Block>;
 Intent load(std::string_view manifest, std::string_view scene, const Read &,
             uint64_t budget = UINT64_MAX, Catalog *catalog = nullptr);
 Table sample(const Track &, const TableDecl &, const Read &, uint64_t budget = UINT64_MAX);
+// Read a published table projection for a downstream-only bake.
+void replay(std::string_view index, const Intent &, Generation &, const std::vector<TableDecl> &, const Read &,
+            const std::function<void(Table &, uint32_t)> &grow);
 std::string error_json(const Error &);
 std::string resolved_manifest(std::string_view manifest, std::string_view build);
 std::string inspect(const std::filesystem::path &path);

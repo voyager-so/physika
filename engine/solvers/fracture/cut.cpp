@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#include <manifold/manifold.h>
+#include "sites.h"
 #include "impact.h"
 
 #include <algorithm>
@@ -25,10 +25,22 @@ struct Plane {
   double distance(vec3 p) const { return dot(normal, p) - offset; }
 };
 
-// Compute the shared section after all other half spaces have clipped it.
-// Only one side of a bisector emits the bond.
-static double section(const MeshGL64& mesh, const Plane& plane, double eps, uint32_t source) {
-  double area = 0;
+struct Shard {
+  int id;
+  double volume;
+  MeshGL64 mesh;
+};
+
+struct Cell {
+  Manifold region;
+  std::vector<Plane> cuts;
+  std::vector<Shard> shards;
+};
+
+// Each cut triangle lies wholly on one opposing component. Its interior
+// point is unambiguous even if the two sides triangulate a patch differently.
+template<class Visit>
+static void section(const MeshGL64& mesh, const Plane& plane, double eps, uint32_t source, Visit visit) {
   for (size_t r = 0; r < mesh.runOriginalID.size(); ++r) {
     if (mesh.runOriginalID[r] == source) continue;
     for (size_t k = mesh.runIndex[r]; k < mesh.runIndex[r + 1]; k += 3) {
@@ -36,57 +48,26 @@ static double section(const MeshGL64& mesh, const Plane& plane, double eps, uint
       vec3 a = vertex(0), b = vertex(1), c = vertex(2);
       if (std::abs(plane.distance(a)) < eps && std::abs(plane.distance(b)) < eps &&
           std::abs(plane.distance(c)) < eps)
-        area += length(cross(b - a, c - a)) * .5;
+        visit(a, b, c);
     }
   }
-  return area;
 }
 
-// Visit nearest cells first. As each half-space trims the piece, discard
-// entire subtrees whose bisectors can no longer reach its bounding sphere.
-struct Sites {
-  struct Node {
-    Box bounds;
-    int left = -1, right = -1, site = -1;
-  };
-  const std::vector<vec3>& points;
-  vec3 metric;
-  std::vector<Node> nodes;
-
-  int build(std::vector<int>& order, int first, int last) {
-    Node n;
-    for (int i = first; i < last; ++i) {
-      vec3 p = points[order[i]] * metric;
-      n.bounds.min = la::min(n.bounds.min, p);
-      n.bounds.max = la::max(n.bounds.max, p);
-    }
-    if (last - first == 1)
-      n.site = order[first];
-    else {
-      vec3 size = n.bounds.Size();
-      int axis = size.y > size.x ? 1 : 0;
-      if (size.z > size[axis]) axis = 2;
-      int mid = (first + last) / 2;
-      std::nth_element(order.begin() + first, order.begin() + mid, order.begin() + last,
-                       [&](int a, int b) { return points[a][axis] < points[b][axis]; });
-      n.left = build(order, first, mid);
-      n.right = build(order, mid, last);
-    }
-    nodes.push_back(n);
-    return int(nodes.size()) - 1;
+static int opposite(const Cell& cell, const Plane& plane, vec3 p, double eps, uint32_t source) {
+  if (cell.shards.size() == 1) return cell.shards.front().id;
+  // The opposite face points along the retained half-space normal.
+  for (auto& shard : cell.shards) {
+    bool inside = false;
+    section(shard.mesh, plane, eps, source, [&](vec3 a, vec3 b, vec3 c) {
+      auto left = [&](vec3 u, vec3 v) {
+        return dot(cross(v-u, p-u), plane.normal) >= -eps * .001 * length(v-u);
+      };
+      inside |= left(a,b) && left(b,c) && left(c,a);
+    });
+    if (inside) return shard.id;
   }
-
-  Sites(const std::vector<vec3>& p, vec3 m) : points(p), metric(m) {
-    std::vector<int> order(p.size());
-    std::iota(order.begin(), order.end(), 0);
-    build(order, 0, int(order.size()));
-  }
-};
-
-struct Cell {
-  Manifold region;
-  std::vector<Plane> cuts;
-};
+  throw std::runtime_error("unmatched fracture interface");
+}
 
 // Construct the convex region against a constant-size enclosing box.
 // No source vertices participate in the nearest-neighbor search.
@@ -137,7 +118,7 @@ static Cell cell(const Manifold& envelope, const Sites& tree, int i, double eps)
     update();
     if (i < j) cuts.push_back(plane);
   }
-  return {piece, std::move(cuts)};
+  return {piece, std::move(cuts), {}};
 }
 
 // Independent clips can land just across a float rounding boundary. Share
@@ -183,15 +164,11 @@ struct Corners {
   }
 };
 
-static void emit(const Manifold& solid, const Cell& cell, int i, double eps, uint32_t source,
-                 Corners& corners) {
-  Manifold piece = solid ^ cell.region;
-  if (piece.Status() != Manifold::Error::NoError) throw std::runtime_error("source clipping failed");
-  if (piece.Volume() <= 0) return;
-  auto mesh = piece.GetMeshGL64();
-  if (piece.Decompose().size() != 1)
-    throw std::runtime_error("disconnected cell: separate loose parts or use more sites");
-  std::cout << "piece " << i << " " << piece.Volume() << " " << mesh.NumVert();
+static void emit(const Shard& shard, const Cell& cell, const std::vector<Cell>& cells,
+                 double eps, uint32_t source, Corners& corners) {
+  auto& mesh = shard.mesh;
+  int i = shard.id;
+  std::cout << "piece " << i << " " << shard.volume << " " << mesh.NumVert();
   Corners::Positions original;
   for (size_t k = 0; k < mesh.NumVert(); ++k) {
     auto p = mesh.GetVertPos(k);
@@ -209,8 +186,25 @@ static void emit(const Manifold& solid, const Cell& cell, int i, double eps, uin
     }
   std::cout << "\n";
   for (auto& p : cell.cuts) {
-    double area = section(mesh, p, eps, source);
-    if (area > eps * eps) std::cout << "bond " << i << " " << p.neighbor << " " << area << "\n";
+    struct Patch {
+      double area = 0;
+      vec3 moment = vec3(0.);
+    };
+    std::map<int, Patch> patches;
+    section(mesh, p, eps, source, [&](vec3 a, vec3 b, vec3 c) {
+      double area = length(cross(b - a, c - a)) * .5;
+      if (area <= 0) return;
+      vec3 center = (a + b + c) / 3.;
+      auto& patch = patches[opposite(cells[p.neighbor], p, center, eps, source)];
+      patch.area += area;
+      patch.moment += area * center;
+    });
+    for (auto& [j, patch] : patches) {
+      if (patch.area <= eps * eps) continue;
+      auto center = patch.moment / patch.area;
+      std::cout << "bond " << i << " " << j << " " << patch.area << " "
+                << center.x << " " << center.y << " " << center.z << "\n";
+    }
   }
 }
 
@@ -280,11 +274,23 @@ int cut() {
       node.bounds = tree.nodes[node.left].bounds.Union(tree.nodes[node.right].bounds);
     }
   }
+  int next = count;
+  std::vector<int> order;
   auto visit = [&](auto&& self, int index, const Manifold& parent) -> void {
     auto& node = tree.nodes[index];
     if (!parent.BoundingBox().DoesOverlap(node.bounds)) return;
     if (node.site >= 0) {
-      emit(parent, cells[node.site], node.site, eps, source, corners);
+      auto& cell = cells[node.site];
+      Manifold clipped = parent ^ cell.region;
+      if (clipped.Status() != Manifold::Error::NoError) throw std::runtime_error("source clipping failed");
+      cell.region = Manifold();
+      if (clipped.Volume() <= 0) return;
+      order.push_back(node.site);
+      for (auto& part : clipped.Decompose()) {
+        if (!(part.Volume() > 0)) throw std::runtime_error("invalid shard volume");
+        int id = cell.shards.empty() ? node.site : next++;
+        cell.shards.push_back({id, part.Volume(), part.GetMeshGL64()});
+      }
       return;
     }
     Manifold local = parent;
@@ -298,6 +304,8 @@ int cut() {
     self(self, node.right, local);
   };
   visit(visit, int(tree.nodes.size()) - 1, solid);
+  for (int i : order)
+    for (auto& shard : cells[i].shards) emit(shard, cells[i], cells, eps, source, corners);
   return 0;
 }
 
@@ -395,6 +403,9 @@ std::vector<Part> partition(const Solid &s, std::array<double, 3> hit, double en
   while (!sites.empty()) {
     Sites tree(sites, vec3(1.));
     std::vector<Part> result;
+    struct Face { Solid *owner; vec3 a,b,c; double end; };
+    std::vector<Face> faces;
+    double exposed = 0;
     double volume = 0;
     for (int i = -1; i < int(sites.size()); ++i) {
       auto clipped = i < 0 ? shell : sites.size() == 1 ? core : core ^ cell(envelope, tree, i, eps).region;
@@ -423,14 +434,38 @@ std::vector<Part> partition(const Solid &s, std::array<double, 3> hit, double en
         volume += child->volume = p.Volume();
         auto mesh = p.GetMeshGL64();
         for (size_t r = 0; r < mesh.runOriginalID.size(); ++r)
-          for (size_t k = mesh.runIndex[r]; k < mesh.runIndex[r+1]; k += 3)
-            child->source.push_back(mesh.runOriginalID[r] == id ? s.source.at(mesh.faceID[k/3]) : -1);
+          for (size_t k = mesh.runIndex[r]; k < mesh.runIndex[r+1]; k += 3) {
+            bool fresh = mesh.runOriginalID[r] != id;
+            child->source.push_back(fresh ? -1 : s.source.at(mesh.faceID[k/3]));
+            if (!fresh) continue;  // Excludes inherited cuts on a second strike.
+            auto vertex = [&](size_t j) {
+              auto p = mesh.vertProperties.data() + 3*mesh.triVerts[j];
+              return vec3(p[0],p[1],p[2]);
+            };
+            auto a = vertex(k), b = vertex(k+1), c = vertex(k+2);
+            double da = .5*length(cross(b-a,c-a));
+            exposed += da;
+            faces.push_back({child.get(),a,b,c,exposed});
+          }
         child->xyz = std::move(mesh.vertProperties);
         child->triangles = std::move(mesh.triVerts);
         result.push_back(std::move(child));
       }
     }
     if (result.empty()) continue;
+    // Equal-area strata across both sides. Reserve the 32nd source for
+    // crushing. A low-discrepancy barycentric pair spreads repeated hits
+    // on a large triangle without changing the fracture random stream.
+    size_t triangle = 0;
+    for (int k=0; exposed>0 && k<31; ++k) {
+      while (faces[triangle].end < (k+.5)*exposed/31) ++triangle;
+      auto &face = faces[triangle];
+      double r=std::sqrt(std::fmod((k+1)*.754877666,1.));
+      double t=std::fmod((k+1)*.569840291,1.);
+      auto p=face.a+r*((1-t)*(face.b-face.a)+t*(face.c-face.a));
+      face.owner->fresh_sites.push_back({p[0],p[1],p[2]});
+      face.owner->sample_area=exposed/31;
+    }
     if (std::abs(volume - s.volume) > s.volume * 1e-5) throw std::runtime_error("impact volume mismatch");
     return result;
   }

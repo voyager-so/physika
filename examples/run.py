@@ -44,6 +44,12 @@ def measure(scene, objects, start):
         threshold = 1 if name == "tower-split" else 0.2
         result["dropped"] = sum(z - height(o) > threshold for o, z in start.items())
         result["tested"] = len(start)
+        if name == "tower-split":
+            scene.frame_set(scene.frame_end)
+            drops = [z - height(o) for o, z in start.items()]
+            if not all(map(math.isfinite, drops)):
+                raise ValueError("Nonfinite final tower pose")
+            result["late_dropped"] = sum(d > threshold for d in drops)
     elif name == "earthquake":
         result["pier_z"] = height(scene.objects["pier"])
     elif name == "avalanche":
@@ -119,6 +125,8 @@ result = dict(
     **measure(scene, objects, start),
 )
 if args.engine == "physika":
+    if any(m["records"] for k, m in report["modules"].items() if k in ("smoke", "fire")):
+        result["gas"] = "skipped (requires Metal or Vulkan)" if report["gas_skipped"] else "baked"
     result["breaks"] = report["breaks"]
     result["engine_seconds"] = report["timings"]["engine"]
 print(json.dumps(result), flush=True)

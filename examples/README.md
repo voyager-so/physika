@@ -1,5 +1,7 @@
 # Bake the same scene with either engine
 
+For standalone scenes see [Python](../docs/standalone.md). For game playback choose [animated glTF or vertex animation textures](../docs/game-engines.md).
+
 [Install Physika](../README.md#install) in Blender 4.5 or later. Run from the repository root,
 with Blender on your PATH. Both commands use the extension to build scenes that call its fracture API.
 The native run uses Blender’s own rigid body solver and has no equivalent dust or debris pass.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -37,6 +38,10 @@ class Table {
   uint32_t capacity() const noexcept { return schema_.capacity; }
   void reserve(uint32_t);
   void resize(uint32_t); // no allocation, refuses above capacity
+  bool has(std::string_view name) const {
+    return std::any_of(schema_.columns.begin(),schema_.columns.end(),
+                       [&](auto &c){ return c.name == name; });
+  }
   size_t index(std::string_view) const;
   const void *data(size_t i) const { return storage_.at(i).get(); }
   void *data(size_t i) { return storage_.at(i).get(); }

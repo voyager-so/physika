@@ -13,6 +13,9 @@ struct Solid {
   std::vector<int> source;
   double volume, minimum, stress, toughness;
   unsigned seed;
+  // Child-local quadrature for this split only, consumed at birth.
+  std::vector<std::array<double,3>> fresh_sites;
+  double sample_area = 0;
   bool remainder = false;
   bool fails(double impulse, double energy, double width) const;
 };

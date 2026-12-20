@@ -39,7 +39,7 @@ struct Population::Data {
     Vec3 p, v, angles, spin, scale;
     Quat orientation;
     int material;
-    uint64_t id;
+    uint64_t id, a, b;
     bool asleep = false;
   };
   std::vector<Chip> chips;
@@ -54,7 +54,7 @@ void Population::checkpoint(core::Checkpoint &io) {
   io(n);
   io.require(n <= capacity && capacity <= (1u << 22));
   if (io.reading()) {
-    io.admit(n, 5*sizeof(dust::XYZ) + sizeof(Quat) + sizeof(int) + sizeof(core::Id), sizeof(Data::Chip));
+    io.admit(n, 5*sizeof(dust::XYZ) + sizeof(Quat) + sizeof(int) + 3*sizeof(core::Id), sizeof(Data::Chip));
     io.admit(capacity - n, 0, sizeof(Data::Chip));
     chips.reserve(capacity);
     chips.resize(n);
@@ -70,6 +70,8 @@ void Population::checkpoint(core::Checkpoint &io) {
     io(chip.orientation);
     io(chip.material);
     io(chip.id);
+    io(chip.a);
+    io(chip.b);
     io.require(chip.material >= 0 && chip.material < 3 && core::stream(chip.id));
   }
 }
@@ -150,7 +152,7 @@ void Population::emit(std::vector<dust::Event> &events, uint32_t tick, const Bir
       Vec3 spin = random_vector();
       auto q = rotation * Quat::sEulerAngles(spin * JPH_PI);
       live.push_back({origin, velocity + direction * speed, q.GetEulerAngles(),
-                      rotation * spin * std::min(65.f, speed / length), scale, q, e.material, id++});
+                      rotation * spin * std::min(65.f, speed / length), scale, q, e.material, id++, e.incident_a, e.incident_b});
     }
   };
   for (size_t i = 0; i < settings.chips.size(); ++i) {
@@ -165,7 +167,8 @@ void Population::emit(std::vector<dust::Event> &events, uint32_t tick, const Bir
   }
 }
 
-void Population::advance(size_t substep, const Frame &poses, const std::vector<ColliderMotion> &motion) {
+void Population::advance(size_t substep, const Frame &poses, const std::vector<ColliderMotion> &motion,
+                         std::vector<Trail>* trails) {
   auto &state = data->state;
   auto &chips = data->chips;
   auto &sys = state.sys;
@@ -181,6 +184,16 @@ void Population::advance(size_t substep, const Frame &poses, const std::vector<C
   Vec3 up = (-gravity).NormalizedOr(Vec3::sZero());
   // All contacts read the same completed rigid step. Only the chip's own
   // state changes, so scheduling cannot change emission or output order.
+  // Preserve chip order around the parallel integration.
+  size_t first = trails ? trails->size() : 0;
+  if (trails) {
+    trails->resize(first+chips.size());
+    for (size_t i=0;i<chips.size();++i) {
+      auto& c=chips[i];
+      (*trails)[first+i]={c.a,c.b,xyz(c.p),{},float(substep)/state.settings.substeps,
+                          float(substep+1)/state.settings.substeps,c.scale.GetX()*c.scale.GetY()};
+    }
+  }
   auto advance = [&](Data::Chip &c) {
     if (c.asleep) return;
     auto &m = effects::debris_profiles[c.material];
@@ -207,7 +220,7 @@ void Population::advance(size_t substep, const Frame &poses, const std::vector<C
     auto &body = *locks.TryGetBody(state.ids[hit.body]);
     Vec3 p = hit.point, n = hit.normal;
     auto &mover = motion[hit.body];
-    Vec3 surface = vec(mover.v) + vec(mover.w).Cross(p - vec(mover.p));
+    Vec3 surface = vec(mover.v) + vec(mover.w).Cross(p - chip_solids.center(hit.body));
     Vec3 relative = c.v - surface;
     float vn = relative.Dot(n);
     Vec3 tangent = relative - n * vn;
@@ -247,8 +260,18 @@ void Population::advance(size_t substep, const Frame &poses, const std::vector<C
   state.parallel_ranges("Chips", chips.size(), count, [&](size_t first, size_t last) {
     for (size_t i = first; i < last; ++i) advance(chips[i]);
   });
+  if (trails) {
+    size_t out=first;
+    for (size_t i=0;i<chips.size();++i) {
+      auto& segment=(*trails)[first+i];
+      auto delta=chips[i].p-vec(segment.start);
+      if (delta==Vec3::sZero()) continue;
+      segment.delta=xyz(delta);
+      (*trails)[out++]=segment;
+    }
+    trails->resize(out);
+  }
 }
-
 void Population::publish(int64_t tick, core::Table &out) {
   auto &state = data->state;
   auto up = (-state.sys.GetGravity()).NormalizedOr(Vec3::sZero());

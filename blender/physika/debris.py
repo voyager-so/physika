@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Stream chip motion through native PC2 mesh caches and instance the visible chips."""
 from contextlib import ExitStack, contextmanager
+import json
 from pathlib import Path
 import shutil
 import struct
@@ -10,46 +11,37 @@ from uuid import uuid4
 import bpy
 import numpy as np
 
-from . import dust
+from . import dust, identity
 from .schema import Error, PLAYBACK
 
 
+def is_generated(obj):
+    return obj.get("physika_debris_cache") and obj.type == 'MESH'
+
+
 def generated(scene):
-    return (o for o in scene.objects if o.type == 'MESH' and o.get("physika_debris_cache"))
+    return filter(is_generated, scene.objects)
 
 
 CACHE = "physika_debris_data"
 KINDS = ("Aggregate", "Splinters", "Glass")
 
 
-class Tracks:
-    """Two vertices per chip. The second half carries XYZ Euler angles."""
-    def __init__(self, size, start, end, file):
-        self.start = start
-        self.file = file
-        file.write(struct.pack("<12siiffi", b"POINTCACHE2", 1, 2 * size, 0, 1, end - start + 1))
-        self.pose = np.zeros((2, size, 3), np.float32)
-        self.extent = np.zeros((2 * size, 3), np.float32)
-        self.birth = np.full(2 * size, end + 1, np.float32)
-        self.live = np.empty(0, np.int32)
-        self.used = 0
-
-    def append(self, frame, positions, angles, scale, live):
-        # Solver::chips compacts survivors in order, then appends births.
-        # Retired slots keep their last transform and are never reused.
-        n = len(positions) - len(self.live)
-        if n < 0 or self.used + n > self.pose.shape[1]:
-            raise ValueError("Inconsistent debris tracks")
-        if n:
-            slots = np.arange(self.used, self.used + n, dtype=np.int32)
-            self.extent[slots] = scale[-n:]
-            self.birth[slots] = frame
-            self.live = np.concatenate((self.live, slots))
-            self.used += n
-        self.pose[0, self.live] = positions
-        self.pose[1, self.live] = angles
-        self.live = self.live[live]
-        self.file.write(memoryview(self.pose).cast("B"))
+class Track:
+    """Two vertices per chip. Blender holds the final PC2 pose after settlement."""
+    def __init__(self, material, name, slots, born, end, last):
+        self.material = material
+        self.name = name
+        self.slots = slots
+        self.start = int(born.min())
+        self.end = end
+        self.frames = end - self.start + 1
+        self.used = len(born)
+        self.bytes = 32 + 24 * self.used * self.frames
+        self.extent = np.zeros((2 * self.used, 3), np.float32)
+        # The second half carries Euler angles and must never be instanced.
+        self.birth = np.full(2 * self.used, last + 1, np.float32)
+        self.birth[:self.used] = born
 
 
 def samples(reader, k, end):
@@ -68,44 +60,114 @@ def samples(reader, k, end):
     return material, until
 
 
-def sequence(reader, count, first, last, folder):
-    # Every chip has exactly one terminal sample, even when it never sleeps.
-    sizes = [0] * 3
-    starts = [last] * 3
-    total = 0
+def batches(indices, born, settled, depth=0):
+    # A PC2 has one frame range for all its points. Bisect the wider
+    # endpoint range, bounding both Blender object and open file counts
+    # (at most 64 per material). Keep small groups in a single mesh.
+    if len(indices) > 32768 and depth < 6:
+        starts, ends = born[indices], settled[indices]
+        values = starts if np.ptp(starts) >= np.ptp(ends) else ends
+        if np.ptp(values):
+            left = values <= values.min() + np.ptp(values) // 2
+            yield from batches(indices[left], born, settled, depth + 1)
+            yield from batches(indices[~left], born, settled, depth + 1)
+            return
+    yield indices
+
+
+def layout(reader, count, first, last):
+    # Population::publish compacts survivors in order, then appends births.
+    # Number in birth order so the second pass can scatter directly into
+    # permanent mesh slots, without sorting the samples of each frame.
+    born, kinds, terminal, streams = [], [], [], []
+    live = np.empty(0, np.int32)
+    survivors = np.empty(0, np.uint32)
+    used = total = 0
     for k in range(last - first + 1):
         material, until = samples(reader, k, last - first)
         total += len(material)
-        for i in range(3):
-            matches = material == i
-            if matches.any():
-                starts[i] = min(starts[i], first + k)
-                sizes[i] += int(np.count_nonzero(matches & (until == last - first)))
-    if total != count or not sum(sizes) or any(not sizes[i] and starts[i] < last for i in range(3)):
+        n = len(material) - len(live)
+        if n < 0 or total > count or not np.array_equal(material[:len(live)], survivors):
+            raise ValueError("Inconsistent debris tracks")
+        if n:
+            born.append(np.full(n, first + k, np.int32))
+            kinds.append(material[-n:].copy())
+            ids = np.frombuffer(reader.column(k, "debris", "id"), "<u8").reshape(len(material))
+            streams.append((ids[-n:] >> 48).astype(np.uint16))
+            live = np.concatenate((live, np.arange(used, used + n, dtype=np.int32)))
+            used += n
+        done = until == last - first
+        if done.any():
+            terminal.append((first + k, live[done]))
+            live = live[~done]
+            survivors = material[~done]
+        else:
+            survivors = material
+    if total != count or not used or len(live):
         raise ValueError("Incomplete debris tracks")
-    required = sum(32 + 24 * n * (last - start + 1) for n, start in zip(sizes, starts) if n)
+    born, kinds = np.concatenate(born), np.concatenate(kinds)
+    streams = np.concatenate(streams)
+    names = {identity.debris_stream(r["name"]): r["name"] for r in reader.manifest["intent"]
+             if r["kind"] == "debris"}
+    origins = {int(k): names[v] for k, v in reader.manifest["streams"].items() if v in names}
+    settled = np.empty_like(born)
+    for frame, indices in terminal:
+        settled[indices] = frame
+    slots = np.empty_like(born)
+    tracks = []
+    offset = 0
+    for i, kind in enumerate(KINDS):
+        indices = np.flatnonzero(kinds == i)
+        if not len(indices):
+            continue
+        for j, group in enumerate(batches(indices, born, settled)):
+            stop = offset + len(group)
+            slots[group] = np.arange(offset, stop, dtype=np.int32)
+            name = f"{kind}_{j}" if j else kind
+            track = Track(i, name, slice(offset, stop), born[group], int(settled[group].max()), last)
+            emitted = {origins[int(key)] for key in np.unique(streams[group])}
+            track.records = [record for record in names.values() if record in emitted]
+            tracks.append(track)
+            offset = stop
+    return tracks, slots
+
+
+def sequence(reader, count, first, last, folder):
+    tracks, slots = layout(reader, count, first, last)
+    required = sum(track.bytes for track in tracks)
     if required > shutil.disk_usage(folder).free:
         raise Error("bake", "disk", "Insufficient space for debris playback",
                     "Free disk space or reduce debris amount.", estimate={"bytes": required})
     with ExitStack() as stack:
-        tracks = {i: Tracks(n, starts[i], last, stack.enter_context((folder / (KINDS[i] + ".pc2")).open("wb")))
-                  for i, n in enumerate(sizes) if n}
-        for k in range(min(starts) - first, last - first + 1):
+        for track in tracks:
+            track.file = stack.enter_context((folder / (track.name + ".pc2")).open("wb"))
+            track.file.write(struct.pack("<12siiffi", b"POINTCACHE2", 1, 2 * track.used, 0, 1, track.frames))
+        pose = np.zeros((2, len(slots), 3), np.float32)
+        scale = np.empty((len(slots), 3), np.float32)
+        live = np.empty(0, np.int32)
+        used = 0
+        for k in range(last - first + 1):
             material, until = samples(reader, k, last - first)
             vectors = [np.frombuffer(reader.column(k, "debris", name), "<f4").reshape(len(material), 3)
                        for name in ("P", "rigid.euler", "scale")]
             if not all(np.isfinite(v).all() for v in vectors):
                 raise ValueError("Invalid debris transform")
-            for i, track in tracks.items():
-                if first + k >= track.start:
-                    mask = material == i
-                    track.append(first + k, *(v[mask] for v in vectors), until[mask] == k)
-        for track in tracks.values():
-            # The Blender mesh only needs the static attributes from here on.
-            del track.pose, track.live
-            expected = 32 + 24 * track.used * (last - track.start + 1)
+            n = len(material) - len(live)
+            if n:
+                new = slots[used:used+n]
+                scale[new] = vectors[2][-n:]
+                live = np.concatenate((live, new))
+                used += n
+            pose[0, live], pose[1, live] = vectors[:2]
+            live = live[until == k]
+            for track in tracks:
+                if track.start <= first + k <= track.end:
+                    for channel in pose:
+                        track.file.write(memoryview(channel[track.slots]).cast("B"))
+        for track in tracks:
+            track.extent[:track.used] = scale[track.slots]
             track.file.flush()
-            if Path(track.file.name).stat().st_size != expected:
+            if Path(track.file.name).stat().st_size != track.bytes:
                 raise OSError("Incomplete debris cache")
         return tracks
 
@@ -266,8 +328,8 @@ def create_objects(scene, reader, count, first, last, folder, base, created):
     try:
         tracks = sequence(reader, count, first, last, folder)
         scene[CACHE] = {}
-        for i, track in tracks.items():
-            kind = KINDS[i]
+        for track in tracks:
+            i, kind = track.material, track.name
             name = "Physika " + kind
             mesh = bpy.data.meshes.new(name)
             scene[CACHE][kind] = {"mesh": mesh}
@@ -275,6 +337,7 @@ def create_objects(scene, reader, count, first, last, folder, base, created):
             created.append(obj)
             obj["physika_debris_cache"] = True
             obj["physika_material"] = PLAYBACK[i]
+            obj["physika_records"] = json.dumps(track.records)
             setup(obj, i, track, last, base, scene[CACHE][kind])
             # A linked copy may survive Clear in the original scene.
             for field, block in scene[CACHE][kind].items():

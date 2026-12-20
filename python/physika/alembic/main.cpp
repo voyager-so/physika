@@ -2,7 +2,7 @@
 // Private little-endian stream from physika.formats. One Ogawa sample per frame.
 #include <Alembic/AbcCoreOgawa/All.h>
 #include <Alembic/AbcGeom/All.h>
-#include <Imath/ImathQuat.h>
+#include <ImathQuat.h>
 #include <iostream>
 #include <map>
 #ifdef _WIN32
@@ -39,12 +39,35 @@ void write_archive(const char* path) {
     auto root = archive.getTop();
     std::map<Id, Body> active;
     OPoints chips;
+    std::vector<OPoints> layers;
+    std::vector<OPolyMesh> surfaces;
     for (size_t frame = 1; std::cin.peek() != EOF; ++frame) {
         auto births = read_value<uint32_t>();
         auto poses = read_value<uint32_t>();
         auto count = read_value<uint32_t>();
-        while (births--) {
-            auto id = read_value<Id>();
+        auto meshes = read_value<uint32_t>();
+        auto groups = read_value<uint32_t>();
+        for (uint32_t i = 0; i < groups; ++i) {
+            auto length = read_value<uint32_t>(), n = read_value<uint32_t>();
+            std::string name(length, ' ');
+            std::cin.read(name.data(), length);
+            if (frame == 1)
+                layers.emplace_back(root, name + "_" + std::to_string(i), sampling);
+            std::vector<Id> ids(n);
+            std::vector<V3f> positions(n), velocities(n);
+            std::vector<float> widths(n);
+            for (auto& id : ids) id = read_value<Id>();
+            for (auto& p : positions) p = point();
+            for (auto& v : velocities) v = point();
+            for (auto& w : widths) w = read_value<float>();
+            OPointsSchema::Sample sample(positions, ids);
+            sample.setVelocities(velocities);
+            sample.setWidths(OFloatGeomParam::Sample(widths, kVertexScope));
+            layers.at(i).getSchema().set(sample);
+        }
+        for (uint64_t i = 0; i < uint64_t(meshes) + births; ++i) {
+            const bool surface = i < meshes;
+            auto id = surface ? i : read_value<Id>();
             auto length = read_value<uint32_t>();
             auto n = read_value<uint32_t>(), t = read_value<uint32_t>();
             std::string name(length, ' ');
@@ -54,6 +77,12 @@ void write_archive(const char* path) {
             for (auto& v : vertices) v = point();
             std::vector<int32_t> indices(size_t(t)*3), sizes(t, 3);
             std::cin.read(reinterpret_cast<char*>(indices.data()), indices.size()*4);
+            if (surface) {
+                if (frame == 1)
+                    surfaces.emplace_back(root, "Surface_" + name, sampling);
+                surfaces.at(i).getSchema().set(OPolyMeshSchema::Sample(vertices, indices, sizes));
+                continue;
+            }
             auto start = archive.addTimeSampling(TimeSampling(dt, dt*frame));
             OXform x(root, name, start);
             OPolyMesh mesh(x, name+"Shape");

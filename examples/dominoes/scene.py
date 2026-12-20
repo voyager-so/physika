@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
-from settings import tiny
+from settings import tiny, subset
 import bpy as b
 from math import cos, floor, sin, tau
 
-n = 1 if tiny else 16
+n = 1 if tiny or subset else 16
 s = b.context.scene
 s.frame_end = 80
 

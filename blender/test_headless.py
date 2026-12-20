@@ -1,4 +1,5 @@
 """Run after isolated installation, as described in README.md."""
+from contextlib import contextmanager
 from decimal import Decimal
 import errno
 from fractions import Fraction
@@ -61,7 +62,9 @@ def shape_data(path, obj):
 
 
 def read_poses(scene, objects, first, last, path):
-    roots = [o for o in scene.rigidbody_world.collection.all_objects if addon.root_slot(o)]
+    # Replay indexes the authored take, including passive colliders.
+    collection = scene.rigidbody_world.collection
+    roots = [o for o in collection.all_objects if addon.root_slot(o)]
     return addon.take.motion(Reader(path), scene, roots, objects, last-first+1)
 
 
@@ -75,6 +78,236 @@ def box(location, size, kind='ACTIVE'):
     obj = rigid_cube(location, size, kind)
     obj.rigid_body.collision_shape = 'BOX'
     return obj
+
+
+def cloth_stress_checks(root):
+    import math
+
+    def bake(obj, pins, shrink, gap, sewing=None):
+        mod = obj.modifiers.new("Cloth", "CLOTH")
+        mod.point_cache.frame_end = 120
+        if pins:
+            obj.vertex_groups.new(name="Hem").add(pins, 1., "REPLACE")
+            mod.settings.vertex_group_mass = "Hem"
+        if sewing is not None:
+            mod.settings.use_sewing_springs = True
+            mod.settings.sewing_force_max = sewing
+        mod.settings.shrink_min = shrink
+        mod.collision_settings.distance_min = gap
+        mod.collision_settings.use_self_collision = True
+        mod.collision_settings.self_distance_min = .009
+        bpy.ops.wm.save_as_mainfile(filepath=str(root / f"cloth-{shrink}.blend"))
+        result = addon.cloth_import.bake_modifier(bpy.context, obj, addon.ENGINE)
+        # PC2 uses object-local coordinates, so the moving parent cancels.
+        p = np.fromfile(result["cache"], "<f4", offset=32).reshape(120, len(obj.data.vertices), 3)
+        assert np.isfinite(p).all()
+        if pins:
+            assert np.allclose(p[:, pins], [obj.data.vertices[i].co[:] for i in pins], atol=1e-6)
+        return p
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=48, y_subdivisions=36)
+    flag = bpy.context.object
+    for v in flag.data.vertices:
+        x, y, _ = v.co
+        v.co = (1.25*x, .015*math.sin(7*(x+1)), 3.55+y)
+    center = (-1.26, -math.sqrt(.034**2 - .01**2))
+    bpy.ops.mesh.primitive_cylinder_add(radius=.027, depth=4.8, location=(*center, 2.4))
+    rod = bpy.context.object
+    flag.parent = rod
+    flag.matrix_parent_inverse = rod.matrix_world.inverted()
+    rod.modifiers.new("Contact", "COLLISION")
+    rod.collision.thickness_outer = .003
+    for frame, height in [(1, 2.4), (18, 2.44), (36, 2.4)]:
+        rod.location.z = height
+        rod.keyframe_insert("location", frame=frame)
+    bpy.context.scene.frame_set(1)
+    bpy.ops.object.effector_add(type="WIND", rotation=(-math.pi/2, 0, -.55))
+    bpy.context.object.field.strength = 180
+    p = bake(flag, [v.index for v in flag.data.vertices if v.co.x < -1.24], 0., .004)
+    assert p[-1, :, 2].min() < 1.8
+    # Measure the edges spanning the pole, including triangles with all
+    # three corners outside it. The polygonal pole is inscribed.
+    edges = np.array([e.vertices[:] for e in flag.data.edges])
+    a, b = p[:, edges.T, :2].transpose(1, 0, 2, 3) - center
+    d = b - a
+    t = np.clip(-(a*d).sum(2) / np.maximum((d*d).sum(2), 1e-20), 0, 1)
+    assert np.linalg.norm(a + d*t[:, :, None], axis=2).min() > .033
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    n = 40
+    vertices, faces = [], []
+    for j in range(23):
+        for i in range(n):
+            angle = i*2*math.pi/n
+            r = .49 + j*.019 + .035*math.cos(8*angle)*j/22
+            vertices.append((r*math.cos(angle), r*math.sin(angle), 2.15-j*.07))
+            if j:
+                k, h = j*n+i, j*n+(i+1)%n
+                faces.append((k, h, h-n, k-n))
+    mesh = bpy.data.meshes.new("Skirt")
+    mesh.from_pydata(vertices, [], faces)
+    skirt = bpy.data.objects.new("Skirt", mesh)
+    bpy.context.scene.collection.objects.link(skirt)
+    bpy.ops.mesh.primitive_uv_sphere_add(location=(0, 0, 1.65))
+    body = bpy.context.object
+    for v in body.data.vertices:
+        v.co.x *= .55
+        v.co.y *= .49
+        v.co.z *= .85
+    body.modifiers.new("Contact", "COLLISION")
+    p = bake(skirt, list(range(n)), .16, .015)
+    hem = p[:, -n:, 2].mean(axis=1)
+    assert abs(hem[1]-hem[0]) < .05 and hem.max() < 1.3
+    assert .8 < hem[-1] < 1.1
+    # A weak stitch cannot overcome the two outside attachments. The
+    # same loose edges with unlimited force should close inside the shell.
+    for force in (.001, 0):
+        bpy.ops.wm.read_homefile(use_empty=True)
+        mesh = bpy.data.meshes.new("Panels")
+        mesh.from_pydata([(x, 0, z) for x in (-1, -.05, .05, 1) for z in (0, 1)],
+                         [(2, 4), (3, 5)], [(0, 2, 3, 1), (4, 6, 7, 5)])
+        panels = bpy.data.objects.new("Panels", mesh)
+        bpy.context.scene.collection.objects.link(panels)
+        p = bake(panels, [0, 1, 6, 7], 0., .015, sewing=force)
+        gaps = np.linalg.norm(p[-1, 2:4] - p[-1, 4:6], axis=1)
+        if force:
+            assert gaps.min() > .09, gaps
+        else:
+            assert gaps.max() < .001, gaps
+    # A symmetric drop should not favour the tessellation diagonal.
+    # Measure the unfiltered simulation cage, including the free tips.
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=32, y_subdivisions=24)
+    sheet = bpy.context.object
+    for v in sheet.data.vertices:
+        x, y, _ = v.co
+        v.co = (1.68*x, 1.43*y, 2.35)
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1.53), scale=(.94, .72, .11))
+    bpy.context.object.modifiers.new("Contact", "COLLISION")
+    p = bake(sheet, [], 0., .015)
+    tips = np.abs(p[23, [0, 32, -33, -1], :2])
+    assert np.ptp(tips, axis=0).max() < .15, tips
+    assert p[-24:, :, 2].max() < 1.70
+    speed = 24*np.linalg.norm(np.diff(p[-25:], axis=0), axis=2)
+    assert speed.max() < .1 and speed.mean() < .01, (speed.max(), speed.mean())
+    print("PASS cloth stress", flush=True)
+
+
+def cloth_modifier_checks(root):
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_plane_add()
+    obj = bpy.context.object
+    mod = obj.modifiers.new("Keep", "CLOTH")
+    mod.point_cache.frame_end = 3
+    group = obj.vertex_groups.new(name="Hem")
+    group.add([0], 1., 'REPLACE')
+    group.add([1], .5, 'REPLACE')
+    mod.settings.vertex_group_mass = group.name
+    mod.settings.use_internal_springs = True
+    bpy.ops.wm.save_as_mainfile(filepath=str(root / "import.blend"))
+    importer = addon.cloth_import
+    faces = [(2, 0, 1), (0, 2, 3)]
+    for order in (faces, faces[::-1]):
+        emitted = []
+        importer.write_collider_faces(lambda *tri: emitted.append(tri), 4, order)
+        assert emitted == [(4, 6, 7), (6, 4, 5)]
+    try:
+        importer.bake_modifier(bpy.context, obj, addon.ENGINE)
+    except ValueError as exc:
+        path = Path(str(exc).split("See ")[-1])
+        report = json.loads(path.read_text())
+        assert any(p["property"] == "use_internal_springs" and p["status"] == "blocked"
+                   for p in report["properties"])
+    else:
+        raise AssertionError("Internal springs require a translation blocker")
+    mod.settings.use_internal_springs = False
+    for key in ("mass", "tension_stiffness"):
+        original = getattr(mod.settings, key)
+        setattr(mod.settings, key, float("nan"))
+        try:
+            importer.bake_modifier(bpy.context, obj, addon.ENGINE)
+        except ValueError as exc:
+            report = json.loads(Path(str(exc).split("See ")[-1]).read_text())
+            assert any(b["property"] == key and "finite" in b["remedy"] for b in report["blockers"])
+        else:
+            raise AssertionError(f"Accepted nonfinite {key}")
+        finally:
+            setattr(mod.settings, key, original)
+    parent = bpy.data.objects.new("Rod", None)
+    bpy.context.scene.collection.objects.link(parent)
+    obj.parent = parent
+    parent.keyframe_insert("location", frame=1)
+    parent.location.x = .25
+    parent.keyframe_insert("location", frame=3)
+    bpy.context.scene.frame_set(2)
+    bpy.ops.mesh.primitive_plane_add(location=(0, 0, -1))
+    collider = bpy.context.object
+    collider.modifiers.new("Contact", "COLLISION")
+    collider.modifiers.new("After contact", "SOLIDIFY")
+    collider.shape_key_add(name="Basis")
+    pose = collider.shape_key_add(name="Moving corner")
+    pose.data[0].co.z = .25
+    pose.keyframe_insert("value", frame=1)
+    pose.value = 1.
+    pose.keyframe_insert("value", frame=3)
+    bpy.ops.mesh.primitive_cube_add()
+    off = bpy.context.object.modifiers.new("Off", "COLLISION")
+    bpy.context.object.collision.use = False
+    off.keyframe_insert("show_viewport", frame=1)
+    off.show_viewport = False
+    off.keyframe_insert("show_viewport", frame=3)
+    bpy.context.view_layer.objects.active = obj
+    bpy.context.scene.frame_set(2)
+    samples = list(importer.nodes(obj, mod.settings))
+    assert samples[0][0] and not samples[1][0] and samples[1][1] > 0
+
+    @contextmanager
+    def solve(engine, source, frames):
+        # Exercise Blender I/O on CPU-only check hosts.
+        lines = source.read_text().splitlines()
+        assert frames == 3 and lines[0].startswith("0 0 2 8 0 0 4 3 ")
+        assert abs(float(lines[0].split()[-2]) - 1000**.5) < 1e-5
+        assert int(lines[0].split()[-1]) == mod.settings.quality
+        assert abs(float(lines[-6].split()[0]) + .75) < 1e-6
+        assert abs(float(lines[-4].split()[2]) + .75) < 1e-6
+        raw = root / "raw"
+        raw.write_bytes(bytes(12 * frames * 8))
+        yield raw
+
+    with patch.object(importer.fabric, "solve", solve):
+        # Four vertices over four square metres. Exercise both warning bounds and rebake.
+        for mass in (.15, 3., .005):
+            mod.settings.mass = mass
+            result = importer.bake_modifier(bpy.context, obj, addon.ENGINE)
+            report = json.loads(Path(result["translation"]).read_text())
+            assert np.isclose(report["intent"]["density"], mass)
+            assert bool(report["warnings"]) == (mass != .15)
+            output, = importer.playback(bpy.context.scene)
+            assert output.modifiers[0].filepath == result["cache"]
+            assert obj.hide_get() and obj.hide_render and obj.hide_viewport
+            assert not output.hide_get() and not output.hide_render and not output.hide_viewport
+            assert bpy.context.scene.frame_current == 2
+            assert obj.modifiers["Keep"] == mod and mod.show_viewport and mod.show_render
+    addon.clear()
+    assert not obj.hide_get() and not obj.hide_render and not obj.hide_viewport and not list(importer.playback(bpy.context.scene))
+    contact = collider.modifiers["Contact"]
+    contact.keyframe_insert("show_viewport", frame=1)
+    contact.show_viewport = False
+    contact.keyframe_insert("show_viewport", frame=3)
+    for frame in (1, 3):
+        bpy.context.scene.frame_set(frame)
+        try:
+            importer.bake_modifier(bpy.context, obj, addon.ENGINE)
+        except ValueError as exc:
+            assert "show_viewport" in str(exc), exc
+            report = json.loads(Path(str(exc).split("See ")[-1]).read_text())
+            blocked = [p["property"] for p in report["properties"] if p["status"] == "blocked"]
+            assert blocked == ["active_collision_index"], blocked
+        else:
+            raise AssertionError("Changing collider membership must block import.")
+        assert bpy.context.scene.frame_current == frame and not obj.hide_get()
+    print("PASS Cloth import, partial pins, parent motion, refusal, rebake and clear")
 
 
 def panel_checks():
@@ -160,7 +393,7 @@ def refused(message):
     assert addon.active_bake is None
 
 
-def scene_checks(root):
+def scene_checks(root, driver_frames=(1, 2) * 30):
     print("TEST scene restoration, failure and exporter validation", flush=True)
     floor_test()
     refused("Save the .blend")
@@ -310,6 +543,130 @@ def scene_checks(root):
     displace.driver_remove("strength")
     check_deform()
     assert floor.name not in sc.objects and displace.strength == 4
+    sc.collection.objects.link(floor)
+    # A field helper must not change another world's slot order.
+    group = bpy.data.collections.new("Field filter")
+    other = bpy.data.scenes.new("Other rigid world")
+    with bpy.context.temp_override(scene=other):
+        bpy.ops.rigidbody.world_add()
+    other.rigidbody_world.collection = group
+    world.effector_weights.collection = group
+    try:
+        try:
+            addon.cache.sync_meshes(sc)
+            raise AssertionError("Added a field to another rigid cache")
+        except ValueError as exc:
+            assert "other rigid worlds" in str(exc)
+        assert not group.objects and addon.cache.SYNC not in sc
+    finally:
+        bpy.data.scenes.remove(other)
+    sc.collection.children.link(group)
+    assert bpy.ops.physika.bake() == {'FINISHED'}
+    helper = sc[addon.cache.SYNC]
+    marker = helper[addon.cache.SYNC]
+    del helper[addon.cache.SYNC]
+    try:
+        try:
+            bpy.ops.physika.clear()
+            raise AssertionError("Cleared an unrecognized helper")
+        except RuntimeError as exc:
+            assert "already in use" in str(exc)
+        assert world.point_cache.is_baked
+    finally:
+        helper[addon.cache.SYNC] = marker
+    other = sc.copy()
+    try:
+        assert bpy.ops.physika.clear() == {'FINISHED'}
+        assert helper.name not in sc.collection.objects and addon.cache.SYNC not in sc
+        assert other[addon.cache.SYNC] == helper and helper.name in group.objects
+        assert not list(addon.cache.orphan_sync(sc))
+    finally:
+        bpy.data.scenes.remove(other)
+    world.effector_weights.collection = None
+    assert list(addon.cache.orphan_sync(sc)) == [helper]
+    assert bpy.ops.physika.clear() == {'FINISHED'}
+    assert not group.objects
+    bpy.data.collections.remove(group)
+    original = ad.action
+    collection = world.collection
+    collection["gain"] = 6.0
+    gain_path = 'rigidbody_world.collection["gain"]'
+    shared = camera.data.driver_add("shift_x").driver
+    shared.type = 'AVERAGE'
+    variable = shared.variables.new()
+    variable.type = 'CONTEXT_PROP'
+    active = variable.targets[0]
+    active.context_property = 'ACTIVE_SCENE'
+    active.data_path = gain_path
+    modifier_path = curve.data_path
+    time = sc.frame_current, sc.frame_subframe
+    # A driver on the scene itself must not acquire a dependency cycle.
+    gravity = sc.driver_add("gravity", 2)
+    gravity.driver.type = 'AVERAGE'
+    read = gravity.driver.variables.new().targets[0]
+    read.id_type = 'SCENE'
+    read.id = sc
+    read.data_path = modifier_path
+    for prop in ("lens", "ortho_scale"):
+        camera_driver = camera.data.driver_add(prop).driver
+        camera_driver.type = 'AVERAGE'
+        source = camera_driver.variables.new().targets[0]
+        source.id_type = 'SCENE'
+        source.id = sc
+        source.data_path = curve.data_path
+        context_var = camera_driver.variables.new()
+        context_var.type = 'CONTEXT_PROP'
+        context_source = context_var.targets[0]
+        context_source.context_property = 'ACTIVE_SCENE'
+        context_source.data_path = curve.data_path
+        gain = camera_driver.variables.new().targets[0]
+        gain.id_type = 'SCENE'
+        gain.id = sc
+        gain.data_path = gain_path
+        assert bpy.ops.physika.bake() == {'FINISHED'}
+        assert world.collection == collection and ad.action == original
+        helper = sc[addon.cache.SYNC]
+        assert helper.constraints[0].target == floor
+        edge = ad.drivers[-1]
+        assert edge.mute and sc.path_resolve(edge.data_path) == floor.type
+        other = sc.copy()
+        try:
+            addon.cache.clear_sync(other)
+            assert context_source.data_path == source.data_path == modifier_path
+            assert active.data_path == gain.data_path == gain_path and sc.path_resolve(active.data_path) == 6
+            for frame in driver_frames:
+                sc.frame_set(frame)
+                assert displace.strength == frame * 2
+                assert sc.path_resolve(context_source.data_path) == displace.strength
+                assert sc.gravity.z == displace.strength
+                expected = (2 * displace.strength + 6) / 3
+                evaluated = camera.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                for data in (camera.data, evaluated.data):
+                    assert data.shift_x == 6
+                    assert np.isclose(getattr(data, prop), expected), (prop, frame, getattr(data, prop), expected)
+            print("PASS playback driver", prop, len(driver_frames), "original + evaluated", flush=True)
+            sc.keyframe_insert("gravity", index=1, frame=7)
+            assert bpy.ops.physika.clear() == {'FINISHED'}
+            curves = action_get_channelbag_for_slot(ad.action, ad.action_slot).fcurves
+            assert ad.action == original and curves.find("gravity", index=1).keyframe_points[0].co.x == 7
+            assert curve.data_path == modifier_path and context_source.data_path == modifier_path
+            assert list(ad.drivers) == [gravity] and read.data_path == modifier_path
+        finally:
+            bpy.data.scenes.remove(other)
+            camera.data.driver_remove(prop)
+    # Losing the generated scene pointer must not strand its channel.
+    addon.cache.sync_meshes(sc)
+    del sc[addon.cache.SYNC]
+    addon.cache.clear_sync(sc)
+    assert list(ad.drivers) == [gravity] and not list(addon.cache.orphan_sync(sc))
+    addon.cache.sync_meshes(sc)
+    addon.cache.clear_sync(sc)
+    sc.driver_remove("gravity", 2)
+    sc.gravity.z = -9.81
+    sc.frame_set(time[0], subframe=time[1])
+    sc.collection.objects.unlink(floor)
+    camera.data.driver_remove("shift_x")
+    del collection["gain"]
     bpy.data.actions.remove(ad.action)
     sc.animation_data_clear()
     world.point_cache.frame_end = 1
@@ -338,6 +695,20 @@ def scene_checks(root):
     assert after == before and camera.data.lens == 33, (
         {key: (before[key], after[key]) for key in before if before[key] != after[key]}, camera.data.lens)
 
+    # Streaming playback must surface a late solver error with its remedy.
+    liquid_progress = import_module(".liquid", addon.__name__).liquid_progress
+    class FailedPour(list):
+        returncode = 1
+    detail = dict(code="liquid.support", message="Liquid left the grid", fix="Reduce the frame interval.")
+    stream = liquid_progress(FailedPour([b"PROGRESS 1 64", b"ERROR " + json.dumps(detail).encode()]))
+    assert next(stream) == 0
+    try:
+        next(stream)
+    except ValueError as exc:
+        assert all(value in str(exc) for value in detail.values()), exc
+    else:
+        raise AssertionError("Missing liquid failure")
+
     original_engine, original_export, original_populate = addon.ENGINE, addon.export, addon.cache.populate
     fake_engine = root / "fake-engine"
     directories = []
@@ -360,9 +731,13 @@ def scene_checks(root):
             fake_engine.write_text('#!/bin/sh\nprintf "ERROR 0: dynamic collision shape needs volume\\n"\nexit 1\n')
             refused(f"{names[0]}: dynamic collision shape needs volume")
             fake_engine.write_text('#!/bin/sh\nexit 0\n')
-            refused("Missing engine summary")
+            refused("Missing worker completion")
             summary = json.dumps(dict(broken=0, outside=[], moving=[], capped=[], fast=[]))
-            fake_engine.write_text('#!/bin/sh\ncp -R "$1" "$2"\n' + f"echo '{'DONE ' + summary}'\n")
+            fake_engine.write_text(
+                '#!/usr/bin/env python3\nimport shutil, sys\n'
+                'def field(): return bytes(iter(lambda: sys.stdin.buffer.read(1)[0], 0))\n'
+                'assert field() == b"bake"\nshutil.copytree(field(), field())\n'
+                f"print('DONE {summary}')\nprint('END')\n")
             refused("Incomplete rigid take")
         addon.ENGINE = original_engine
 
@@ -370,13 +745,42 @@ def scene_checks(root):
             original_populate(*args)
             raise RuntimeError("injected cache write failure")
 
-        addon.cache.populate = fail_during_write
-        refused("injected cache write failure")
+        with patch.object(addon.cache, "populate", fail_during_write):
+            refused("injected cache write failure")
+        child = addon.worker._child
+        assert child and child.poll() is None
         assert not world.point_cache.is_baked
+
+        def denied_output(report, commit):
+            with addon.bake_resources(sc, report["bodies"], saving=True):
+                raise PermissionError(errno.EACCES, "output denied")
+
+        try:
+            addon.bake_project(sc, root / "denied.blend", denied_output)
+        except addon.Error as exc:
+            assert exc.code == "bake.output_path" and "output" in exc.report["fix"]
+            assert "output denied" in str(exc)
+        else:
+            raise AssertionError("Published to an inaccessible output")
+        assert not world.point_cache.is_baked and addon.active_bake is None
+        for code in (errno.EACCES, errno.EROFS, errno.EIO, errno.ENAMETOOLONG):
+            with patch.object(addon.cache, "populate", side_effect=OSError(code, "cache unavailable")):
+                try:
+                    addon.bake()
+                except addon.Error as exc:
+                    assert exc.code == "bake.path" and "writable" in exc.report["fix"]
+                    assert "cache unavailable" in str(exc) and "writable" in str(exc)
+                else:
+                    raise AssertionError("Baked into an inaccessible cache")
+                assert not world.point_cache.is_baked and addon.active_bake is None
         with patch.object(addon.cache, "populate", side_effect=OSError(errno.ENOSPC, "injected disk full")):
             refused("Out of disk space")
+        assert addon.worker._child is child
+        child.kill()
+        child.wait(timeout=10)
         with patch.object(addon.cache, "populate", side_effect=MemoryError):
             refused("Out of memory")
+        assert addon.worker._child is not child
         assert not world.point_cache.is_baked
     finally:
         addon.ENGINE, addon.export, addon.cache.populate = original_engine, original_export, original_populate
@@ -384,6 +788,10 @@ def scene_checks(root):
     assert world.enabled
     assert set(bpy.data.actions.keys()) == actions and snapshot(sc) == before and camera.data.lens == 33
 
+    # Abandon a live export with the worker blocked on the unpublished path.
+    with addon.worker.Request(original_engine, "export", "gas", root / "cancel.vsim") as pending:
+        cancelled = pending.child
+    assert cancelled.poll() is not None and not (root / "cancel.vsim").exists()
     for attempt in range(2):
         assert bpy.ops.physika.bake() == {'FINISHED'}
         assert world.enabled and world.point_cache.is_baked and not bpy.ops.physika.bake.poll()
@@ -527,6 +935,17 @@ def library_checks(root):
 
 
 def concave_checks(root):
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    plate = bpy.context.object
+    plate.name = "Broken plate"
+    plate.data.clear_geometry()
+    plate.data.from_pydata([(0, 0, 0), (1, 0, 0), (2, 0, 0)], [], [(0, 1, 2)])
+    bpy.ops.rigidbody.object_add()
+    plate.rigid_body.collision_shape = 'MESH'
+    bpy.ops.wm.save_as_mainfile(filepath=str(root / "collinear.blend"))
+    refused("Broken plate: active mesh has no usable triangles")
+
     print("TEST interlocking active meshes, convex control and rebake", flush=True)
     from math import cos, sin, pi
     bpy.ops.wm.read_homefile(use_empty=True)
@@ -882,6 +1301,136 @@ def feature_checks(root):
     print('PASS feature comparisons', flush=True)
 
 
+def drum_scene():
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.fps = 30
+    scene.render.fps_base = 1.001
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, -.5))
+    bpy.context.object.scale = (4, 4, .5)
+    bpy.ops.rigidbody.object_add(type='PASSIVE')
+    bpy.context.object.rigid_body.collision_shape = 'BOX'
+    world = scene.rigidbody_world
+    world.substeps_per_frame = 4
+    world.time_scale = .75
+    world.point_cache.frame_end = 24
+    bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=1, depth=1, location=(0, 0, .5))
+    src = bpy.context.object
+    for v in src.data.vertices:
+        if round(np.arctan2(v.co.y, v.co.x)*24/np.pi) % 2:
+            v.co.x *= .80
+            v.co.y *= .80
+    src.data.update()
+    return scene, src
+
+
+def explosion_checks(root):
+    # Hero Kiln. Fracture precedes the shot's change from ten to three
+    # substeps. The last sample before the 0.24 s charge is frame 6.
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.fps = 24
+
+    def box(position, half, body=None):
+        bpy.ops.mesh.primitive_cube_add(location=position)
+        obj = bpy.context.object
+        obj.scale = half
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        if body:
+            bpy.ops.rigidbody.object_add(type=body)
+            obj.rigid_body.collision_shape = "BOX"
+        return obj
+
+    box((0, 0, -.1), (3.12, 3.12, .1), "PASSIVE")
+    wall = box((0, 0, 1.001), (1.75, .09, 1))
+    addon.fracture(wall, count=30, seed=52, strength=.04)
+    addon.debris(wall, amount=.35)
+    addon.smoke(wall, material="concrete_dust", voxel=6.24/64, amount=.65)
+    outlets = [box(p, (.006,)*3, "ACTIVE") for p in
+               [(-.32, -.36, .78), (-.1, -.4, .85), (.1, -.36, .65)]]
+    for obj in outlets:
+        obj.rigid_body.kinematic = True
+    addon.fire(outlets, material="explosion", amount=2, start=.24, duration=.12, voxel=6.24/64)
+    world = scene.rigidbody_world
+    world.substeps_per_frame = 3
+    scene.frame_end = world.point_cache.frame_end = 6
+    bpy.ops.wm.save_as_mainfile(filepath=str(root / "kiln.blend"))
+    report = addon.bake()
+    assert report["frames"] == 6 and report["breaks"] == 0, report
+    if not report["gas_skipped"]:
+        import openvdb
+        volumes = [o.data for o in scene.objects if o.type == "VOLUME"]
+        assert len(volumes) == 2
+        for volume in volumes:
+            folder = Path(bpy.path.abspath(volume.filepath)).parent
+            for frame in range(1, 7):
+                grids, _ = openvdb.readAll(str(folder / f"dust_{frame:07}.vdb"))
+                assert any(g.name == "density" for g in grids)
+                for grid in grids:
+                    assert not grid.activeVoxelCount(), (frame, grid.name)
+                    if grid.name in {"density", "flame"}:
+                        assert grid.background == 0, (frame, grid.name)
+    print("PASS pre-ignition Kiln", "rigid only" if report["gas_skipped"] else "rigid and gas", flush=True)
+
+
+def fluted_drum(root):
+    scene, src = drum_scene()
+    world = scene.rigidbody_world
+    cells = import_module(".cut", addon.__package__).cells
+    src.data.calc_loop_triangles()
+    args = ('CONCRETE', 128, 21, [v.co[:] for v in src.data.vertices],
+            [t.vertices[:] for t in src.data.loop_triangles])
+    pieces, bonds, *_ = cells(addon.ENGINE, *args)
+    repeat, again, *_ = cells(addon.ENGINE, *args)
+    assert len(pieces) > 128 and pieces.keys() == repeat.keys() and bonds == again
+    for key, (volume, _, xyz, faces) in pieces.items():
+        assert volume > 0 and np.array_equal(xyz, repeat[key][2]) and faces == repeat[key][3]
+    # Every cut triangle must contribute its area exactly once per side.
+    areas = {key: 0. for key in pieces}
+    for a, b, area, _ in bonds:
+        assert a != b and area > 0
+        areas[a] += area
+        areas[b] += area
+    for key, (_, _, xyz, faces) in pieces.items():
+        u, v, w = xyz[[f[1:] for f in faces if f[0] < 0]].transpose(1, 0, 2)
+        assert np.isclose(areas[key], np.linalg.norm(np.cross(v-u, w-u), axis=1).sum()/2)
+    result = addon.fracture(src, material="stone", count=128, seed=21, detail=0)
+    assert result == dict(pieces=len(pieces), bonds=len(bonds))
+    mass = sum(o.rigid_body.mass for o in world.collection.all_objects if o.rigid_body.type == 'ACTIVE')
+    assert np.isclose(mass, 2700 * 24 * .8 * np.sin(np.pi/24))
+    impulses = sorted(o.rigid_body_constraint.breaking_threshold for o in world.constraints.all_objects)
+    forces = np.sort([4e6 * area for _, _, area, _ in bonds])
+    np.testing.assert_allclose(impulses, forces * (.75 * 1.001 / 120), rtol=1e-5)
+    # The force of a generated bond survives a later clock edit.
+    world.substeps_per_frame += 1
+    path, out = root / "drum", root / "drum-take"
+    export_scene(scene, path, print)
+    reader = Reader(path)
+    column = reader.scene["tables"]["links"]["columns"]["break_force"]
+    np.testing.assert_allclose(np.sort(np.frombuffer(reader._read(column, -1), "<f4")), forces, rtol=1e-5)
+    # A free stack loads tiny flute tips through the shared plane.
+    # The original point reactions tore a shard off the bottom drum.
+    scene, src = drum_scene()
+    drums = [src]
+    for i in range(1, 3):
+        obj = src.copy()
+        obj.data = src.data.copy()
+        scene.collection.objects.link(obj)
+        obj.location.z += i
+        drums.append(obj)
+    for seed, obj in enumerate(drums, 1):
+        addon.fracture(obj, material="stone", count=128, seed=seed, detail=0)
+    path = root / "column"
+    export_scene(scene, path, print)
+    proc = subprocess.run([addon.ENGINE, path, out, "--threads", "1"], capture_output=True,
+                          text=True, check=True, timeout=30)
+    assert json.loads(proc.stdout.splitlines()[-1][5:])["broken"] == 0
+    take = Reader(out)
+    poses = np.array([np.frombuffer(take.column(k, "pieces", "P"), "<f4").reshape(-1, 3)
+                      for k in take.ticks()])
+    assert len(poses) == 24 and np.max(np.linalg.norm(poses - poses[0], axis=2)) < .01
+
+
 def fracture_geometry_checks():
     def prism(points, cap, count, height=0):
         n = len(points)
@@ -910,8 +1459,11 @@ def fracture_geometry_checks():
             coords = iter(map(float, data.split()[:3 * int(count)]))
             corners[index] = set(zip(coords, coords, coords))
             assert len(corners[index]) == int(count)
-        for tag, a, b, _ in (r for r in rows if r[0] == "bond"):
-            assert len(corners[a] & corners[b]) >= 4, (a, b)
+        for tag, a, b, _, center in (r for r in rows if r[0] == "bond"):
+            common = corners[a] & corners[b]
+            assert len(common) >= 4, (a, b)
+            patch = np.array(list(common))
+            assert np.allclose(list(map(float, center.split())), (patch.min(0) + patch.max(0)) / 2)
         return volumes
 
     assert np.allclose(pane(0), pane(100))
@@ -954,6 +1506,17 @@ def intent_checks(root):
     bpy.ops.mesh.primitive_cube_add(size=4)
     wall = bpy.context.object
     wall.name = "Wall"
+    future = json.dumps([dict(kind="future_module", name="shot", targets=["wall"])])
+    scene["physika_intent"] = future
+    try:
+        addon.intent()
+    except addon.Error as exc:
+        assert exc.code == "intent.unsupported" and "future_module" in str(exc)
+        assert "newer version" in exc.report["fix"]
+    else:
+        raise AssertionError("Read unknown records as current intent")
+    assert scene["physika_intent"] == future
+    del scene["physika_intent"]
     from importlib import import_module
     identity = import_module(".identity", addon.__package__)
     registry = {}
@@ -970,22 +1533,29 @@ def intent_checks(root):
             assert exc.report["message"] and exc.report["fix"] and exc.code.startswith(exc.report["module"] + ".")
     addon.fracture(wall, material="concrete", count=200, seed=1)
     addon.debris(wall)
-    row = addon.smoke(wall, material="concrete_dust")
+    explicit = addon.smoke(wall, material="concrete_dust")
+    assert addon.intent()[-1] == explicit
+    row = addon.smoke(wall)
+    assert row == explicit and "solver" not in row and row["material"] == "concrete_dust"
     assert row["voxel"] == .2 and row["profile"]["area"] == .18
+    # Playback materials must cover every advertised preset, even on CPU hosts.
+    assert addon.dust.COLORS.keys() == addon.help("smoke")["presets"].keys()
     assert "implicit" not in row and "implicit" not in scene["physika_intent"]
     assert addon.help("fracture")["presets"]["wood"]["density"] == 650
     job = addon._Bake()
     job.process = Mock(returncode=1)
     job.scene = scene
     job.dust = [row, dict(row, name="Second")]
-    job.error = "ERROR budget smoke.memory 600000000 1 Combined smoke allocation exceeds 512 MiB."
+    detail = dict(code="smoke.capacity", module="smoke", message="Insufficient smoke capacity",
+                  fix="Increase voxel spacing", path="dust.1")
+    job.error = "ERROR " + json.dumps(detail)
     try:
         job.finish()
-        raise AssertionError("Accepted a smoke memory refusal")
+        raise AssertionError("Accepted a smoke capacity refusal")
     except addon.Error as exc:
-        assert exc.report["record"] == "Second" and exc.report["target"] == "Wall"
-        assert exc.report["estimate"]["bytes"] == 600000000
+        assert exc.report == detail
     stored = addon.intent()
+    stored[1]["solver"] = "smoke"  # 0.2 explicit declaration
     del stored[1]["profile"], stored[1]["turbulence"]
     scene["physika_intent"] = json.dumps(stored)
     assert addon.intent()[1] == row
@@ -1159,7 +1729,7 @@ def fracture_surface_checks():
     print("PASS fracture render surfaces", flush=True)
 
 
-def impact_checks(root):
+def impact_scene():
     bpy.ops.wm.read_homefile(use_empty=True)
     sc = bpy.context.scene
     box((0, 0, -5), 10, 'PASSIVE')
@@ -1178,7 +1748,12 @@ def impact_checks(root):
     addon.smoke(src, voxel=.1)
     sc.rigidbody_world.point_cache.frame_end = 28
     sc.frame_set(3, subframe=.25)
-    # Resume after the first split, with live children and a retired parent.
+    return sc, src
+
+
+def impact_checks(root):
+    sc, src = impact_scene()
+    # Resume before the first split and again with live children and a retired parent.
     scene = root / "impact.vsim"
     export_scene(sc, scene, print)
     # A native host can also request state for a variable-length output.
@@ -1191,7 +1766,7 @@ def impact_checks(root):
     report = addon.bake()
     assert report["breaks"] > 0
     assert report["modules"]["debris"]["count"] > 0
-    assert {row["kind"] for row in report["outputs"]} == {"debris", "smoke"}
+    assert {row["kind"] for row in report["outputs"]} == ({"debris"} if report["gas_skipped"] else {"debris", "smoke"})
     assert sc.frame_current_final == 3.25
     assert sc.rigidbody_world.point_cache.is_baked
     bpy.ops.wm.save_as_mainfile(filepath=str(path))
@@ -1207,9 +1782,10 @@ def impact_checks(root):
     assert remnant["physika_mass"] > 500
     assert sum(v.co.z > .499 for v in remnant.data.vertices) >= 4
     first = min(o["physika_birth"] for o in pieces)
-    assert first <= 22
+    assert 7 < first - 1 <= 21
     full = root / "shards.vsim"
-    subprocess.run([addon.ENGINE, scene, full, "--threads", "1", "--checkpoint-every", "21"], check=True)
+    subprocess.run([addon.ENGINE, scene, full, "--threads", "1", "--checkpoint-every", "7"], check=True)
+    compare_resume(full, 7)
     compare_resume(full, 21)
     for frame in (28, first - 1, first):
         sc.frame_set(frame)
@@ -1354,10 +1930,12 @@ def fracture_checks(root):
         addon.debris(src)
         addon.smoke(src, voxel=.2)
         src.name += " renamed"
-        addon.smoke(src, material=material.lower() + "_dust")
+        addon.smoke(src, material=None if material == "CONCRETE" else material.lower() + "_dust")
         chips_row, smoke_row = addon.intent()
         assert chips_row["targets"] == smoke_row["targets"] and smoke_row["voxel"] == .1
         assert chips_row["material"] == material.lower()
+        # Test cache delivery over the full shot at a coarse resolution.
+        smoke_row = addon.smoke(src, material=smoke_row["material"], voxel=.3)
         copy = src.copy()
         other = bpy.data.scenes.new("Shared source")
         other.collection.objects.link(copy)
@@ -1375,6 +1953,9 @@ def fracture_checks(root):
         if material == "WOOD":
             # Cross the stream chunk boundary and preserve per-material order.
             class DebrisTake:
+                manifest = dict(intent=[dict(kind="debris", name=name) for name in ("Early", "Late/2")],
+                                streams={"4": "debris:Early/debris", "7": "debris:Late%2F2/debris"})
+
                 def __init__(self, data):
                     self.data = data
 
@@ -1383,6 +1964,8 @@ def fracture_checks(root):
 
                 def column(self, k, table, name):
                     part = self.data[self.data[:, 9] == k + 7]
+                    if name == "id":
+                        return np.arange(len(part), dtype="<u8") + ((7 if k >= 3 else 4) << 48)
                     if name == "material":
                         return part[:, 11].astype("<u4")
                     if name in ("rigid.first", "rigid.last"):
@@ -1427,6 +2010,30 @@ def fracture_checks(root):
                 pass
             assert shared_mesh not in bpy.data.meshes
             bpy.data.scenes.remove(other)
+            # Two bursts of the same material. Only the moving frames belong
+            # on disk. An early PC2 must clamp after its last sample even
+            # when another batch starts and when seeking backwards.
+            burst = np.zeros((32770, 12), np.float32)
+            burst[:, 0] = 17
+            burst[:, 6:9] = 1
+            burst[:, 9:11] = [7, 12]
+            burst[-2:, 0] = [3, 5]
+            burst[-2:, 9:11] = [[10, 10], [11, 12]]
+            with addon.chips.install(sc, DebrisTake(burst), len(burst), 7, 12):
+                early, late = sorted(addon.chips.generated(sc), key=lambda o: o.modifiers[0].frame_start)
+                assert json.loads(early["physika_records"]) == ["Early"]
+                assert json.loads(late["physika_records"]) == ["Late/2"]
+                for o, size in ((early, 32768), (late, 2)):
+                    path = Path(bpy.path.abspath(o.modifiers[0].filepath))
+                    assert path.stat().st_size == 32 + 24 * size
+                for frame, x in ((12, 5), (9, None), (10, 4)):
+                    sc.frame_set(frame, subframe=.5)
+                    positions = [o.matrix_world.translation.x
+                                 for o in bpy.context.evaluated_depsgraph_get().object_instances if o.is_instance]
+                    assert positions.count(17) == 32768
+                    assert [p for p in positions if p != 17] == ([] if x is None else [x])
+            with addon.chips.install(sc, None, 0, 7, 12):
+                pass
             # A survivor moves into the retired chip's row in the sparse
             # stream. Its instance must keep its identity across the shutter.
             rows = np.zeros((6, 12), np.float32)
@@ -1458,7 +2065,7 @@ def fracture_checks(root):
         assert report["modules"]["debris"]["count"] > 0
         assert all(o["name"] != "Silent" for o in report["outputs"])
         assert addon.remove("debris", "Silent")
-        assert {o["kind"] for o in report["outputs"]} == {"smoke", "debris"}
+        assert {o["kind"] for o in report["outputs"]} == ({"debris"} if report["gas_skipped"] else {"smoke", "debris"})
         assert report["modules"]["smoke"]["records"] == 1 and not report["resumable"]
         chips, = addon.chips.generated(sc)
         assert chips.name == "Physika " + dict(CONCRETE="Aggregate", WOOD="Splinters", GLASS="Glass")[material]
@@ -1476,140 +2083,144 @@ def fracture_checks(root):
         assert np.allclose(distances(8), initial, atol=1e-5)
         assert np.max(abs(distances(36) - initial)) > .01
         final = centers(36)
-        if material == "WOOD":
-            archive = root / "archive"
-            archive.mkdir()
-            old = next(o.data for o in sc.objects if o.type == 'VOLUME')
-            original = Path(bpy.path.abspath(old.filepath)).parent
-            bpy.ops.wm.save_as_mainfile(filepath=str(archive / "copy.blend"), copy=True, relative_remap=True)
-            assert Path(bpy.path.abspath(old.filepath)).parent == original
-            path = str(archive / "saved.blend")
-            bpy.ops.wm.save_as_mainfile(filepath=path, relative_remap=True)
-            bpy.ops.wm.open_mainfile(filepath=path)
-            sc = bpy.context.scene
-            pieces = [o for o in sc.rigidbody_world.collection.all_objects if o.rigid_body.type == 'ACTIVE']
-            assert sc.rigidbody_world.point_cache.is_baked and np.allclose(centers(36), final)
-        import openvdb
-        obj, = [o for o in sc.objects if o.type == 'VOLUME']
-        volume = obj.data
-        if material == "WOOD":
-            assert Path(bpy.path.abspath(volume.filepath)).parent.resolve() == original.resolve()
-            playback, = addon.chips.generated(sc)
-            assert Path(bpy.path.abspath(playback.modifiers[0].filepath)).resolve() == motion
-            assert volume.is_sequence and volume.frame_duration == 36 and volume.filepath.startswith("//")
-        folder = Path(bpy.path.abspath(volume.filepath)).parent
-        def density(frame):
-            return openvdb.read(str(folder / f"dust_{frame:07}.vdb"), "density")
-        assert not density(1).activeVoxelCount()
-        assert density(36).activeVoxelCount() > 100
-        if material == "WOOD":
-            assert len(list(folder.glob("*.vdb"))) == 36
-            child = bpy.data.collections.new("Effects")
-            sc.collection.children.link(child)
-            child.objects.link(obj)
-            sc.collection.objects.unlink(obj)
-            instance = bpy.data.objects.new("Effects instance", None)
-            instance.instance_type = 'COLLECTION'
-            instance.instance_collection = child
-            sc.collection.objects.link(instance)
-            try:
-                addon.clear(sc)
-            except RuntimeError as exc:
-                assert "shared collection" in str(exc)
-            else:
-                raise AssertionError("Clear removed instanced dust")
-            assert sc.rigidbody_world.point_cache.is_baked
-            bpy.data.objects.remove(instance, do_unlink=True)
-            group = bpy.data.node_groups.new("Dust instances", "GeometryNodeTree")
-            node = group.nodes.new("GeometryNodeCollectionInfo")
-            node.inputs["Collection"].default_value = child
-            try:
-                addon.clear(sc)
-            except RuntimeError as exc:
-                assert "shared collection" in str(exc)
-            else:
-                raise AssertionError("Clear erased Geometry Nodes dust")
-            assert obj.name in child.objects and folder.exists()
-            bpy.data.node_groups.remove(group)
-        with bpy.context.temp_override(point_cache=sc.rigidbody_world.point_cache):
-            assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
-        if material == 'WOOD':
-            # Failure restores the previous Volume without retiring any
-            # complete sequence that a saved project could reference.
-            output = Mock()
-            output.index.return_value = {"grids": {"dust.0": {"count": 0}}}
-            output.field.return_value = b""
-            settings = [smoke_row]
-            # OpenVDB can return normally after a failed flush. Exercise
-            # both a missing header and an intact header with a short body.
-            project = Path(bpy.data.filepath).parent
-            existing = set(project.glob("physika_dust_*"))
-            write = openvdb.write
-            for length in (0, -1):
-                def short_write(path, grids):
-                    write(path, grids=grids)
-                    with open(path, "r+b") as file:
-                        file.truncate(0 if length == 0 else Path(path).stat().st_size - 1)
-                with patch.object(openvdb, "write", short_write):
-                    try:
-                        with addon.dust.install(settings, output, sc, 1, 1):
-                            raise AssertionError("Published a truncated dust sequence")
-                    except OSError as exc:
-                        assert "disk space" in str(exc), exc
-                assert set(project.glob("physika_dust_*")) == existing
-                assert list(addon.dust.generated(sc)) == [obj] and density(36).activeVoxelCount()
-            try:
-                with addon.dust.install(settings, output, sc, 1, 1):
-                    raise RuntimeError("rigid import failed")
-            except RuntimeError as exc:
-                assert str(exc) == "rigid import failed"
-            assert set(project.glob("physika_dust_*")) == existing
-            # An interrupted publisher can already have replaced the blend.
-            try:
-                with addon.dust.install(settings, output, sc, 1, 1) as commit:
-                    commit()
-                    raise InterruptedError
-            except InterruptedError:
-                pass
-            published, = set(project.glob("physika_dust_*")) - existing
-            assert (published / "dust_0000001.vdb").is_file()
-            existing.add(published)
-            assert folder.is_dir()
-            assert list(addon.dust.generated(sc)) == [obj] and density(36).activeVoxelCount()
-            old_chips, = addon.chips.generated(sc)
-
-            def failed_save(report, commit_dust):
-                new_chips, = addon.chips.generated(sc)
-                assert new_chips != old_chips
-                assert sc[addon.chips.CACHE]["Splinters"]["mesh"] == new_chips.data
-                assert sc.rigidbody_world.point_cache.is_baked
-                assert obj not in list(addon.dust.generated(sc))
-                raise OSError(errno.ENOSPC, "save failed")
-
-            original = Path(path).read_bytes()
-            chip_dirs = set(project.glob("physika_debris_*"))
-            try:
-                addon.bake_project(sc, Path(path), failed_save)
-                raise AssertionError("Ignored save failure")
-            except RuntimeError as exc:
-                assert exc.code == "bake.disk" and exc.report["estimate"]["bytes"] > 0
-            assert not sc.rigidbody_world.point_cache.is_baked
-            assert set(project.glob("physika_debris_*")) == chip_dirs
-            assert list(addon.chips.generated(sc)) == [old_chips]
-            assert sc[addon.chips.CACHE]["Splinters"]["mesh"] == old_chips.data
-            assert Path(path).read_bytes() == original
-            assert set(project.glob("physika_dust_*")) == existing
-            assert folder.is_dir()
-            assert list(addon.dust.generated(sc)) == [obj] and density(36).activeVoxelCount()
-        if material != 'GLASS':
-            if material != "WOOD":
-                assert addon.remove("smoke", smoke_row["name"])
-            assert bpy.ops.physika.bake() == {'FINISHED'}
-            assert sum(o.type == 'VOLUME' for o in sc.objects) == int(material == "WOOD")
-            assert density(36).activeVoxelCount()
+        if report["gas_skipped"]:
+            assert any("Metal or Vulkan GPU" in w for w in report["warnings"])
+            assert not list(addon.dust.generated(sc))
+        else:
             if material == "WOOD":
-                folder = Path(bpy.path.abspath(next(addon.dust.generated(sc)).data.filepath)).parent
+                archive = root / "archive"
+                archive.mkdir()
+                old = next(o.data for o in sc.objects if o.type == 'VOLUME')
+                original = Path(bpy.path.abspath(old.filepath)).parent
+                bpy.ops.wm.save_as_mainfile(filepath=str(archive / "copy.blend"), copy=True, relative_remap=True)
+                assert Path(bpy.path.abspath(old.filepath)).parent == original
+                path = str(archive / "saved.blend")
+                bpy.ops.wm.save_as_mainfile(filepath=path, relative_remap=True)
+                bpy.ops.wm.open_mainfile(filepath=path)
+                sc = bpy.context.scene
+                pieces = [o for o in sc.rigidbody_world.collection.all_objects if o.rigid_body.type == 'ACTIVE']
+                assert sc.rigidbody_world.point_cache.is_baked and np.allclose(centers(36), final)
+            import openvdb
+            obj, = [o for o in sc.objects if o.type == 'VOLUME']
+            volume = obj.data
+            if material == "WOOD":
+                assert Path(bpy.path.abspath(volume.filepath)).parent.resolve() == original.resolve()
+                playback, = addon.chips.generated(sc)
+                assert Path(bpy.path.abspath(playback.modifiers[0].filepath)).resolve() == motion
+                assert volume.is_sequence and volume.frame_duration == 36 and volume.filepath.startswith("//")
+            folder = Path(bpy.path.abspath(volume.filepath)).parent
+            def density(frame):
+                return openvdb.read(str(folder / f"dust_{frame:07}.vdb"), "density")
+            assert not density(1).activeVoxelCount()
+            assert density(36).activeVoxelCount() > 100
+            if material == "WOOD":
+                assert len(list(folder.glob("*.vdb"))) == 36
+                child = bpy.data.collections.new("Effects")
+                sc.collection.children.link(child)
+                child.objects.link(obj)
+                sc.collection.objects.unlink(obj)
+                instance = bpy.data.objects.new("Effects instance", None)
+                instance.instance_type = 'COLLECTION'
+                instance.instance_collection = child
+                sc.collection.objects.link(instance)
+                try:
+                    addon.clear(sc)
+                except RuntimeError as exc:
+                    assert "shared collection" in str(exc)
+                else:
+                    raise AssertionError("Clear removed instanced dust")
+                assert sc.rigidbody_world.point_cache.is_baked
+                bpy.data.objects.remove(instance, do_unlink=True)
+                group = bpy.data.node_groups.new("Dust instances", "GeometryNodeTree")
+                node = group.nodes.new("GeometryNodeCollectionInfo")
+                node.inputs["Collection"].default_value = child
+                try:
+                    addon.clear(sc)
+                except RuntimeError as exc:
+                    assert "shared collection" in str(exc)
+                else:
+                    raise AssertionError("Clear erased Geometry Nodes dust")
+                assert obj.name in child.objects and folder.exists()
+                bpy.data.node_groups.remove(group)
+            with bpy.context.temp_override(point_cache=sc.rigidbody_world.point_cache):
+                assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
+            if material == 'WOOD':
+                # Failure restores the previous Volume without retiring any
+                # complete sequence that a saved project could reference.
+                output = Mock()
+                settings = [smoke_row]
+                project = Path(bpy.data.filepath).parent
+                output.path = project / "mock-take"
+                grid = output.path / "vdb/dust.0"
+                grid.mkdir(parents=True)
+                copy = shutil.copyfile
+                copy(folder / "dust_0000001.vdb", grid / "000000.vdb")
+                existing = set(project.glob("physika_dust_*"))
+                for length in (0, -1):
+                    def short_write(src, path):
+                        copy(src, path)
+                        with open(path, "r+b") as file:
+                            file.truncate(0 if length == 0 else Path(path).stat().st_size - 1)
+                    with patch.object(shutil, "copyfile", short_write):
+                        try:
+                            with addon.dust.install(settings, output, sc, 1, 1):
+                                raise AssertionError("Published a truncated dust sequence")
+                        except OSError as exc:
+                            assert "disk space" in str(exc), exc
+                    assert set(project.glob("physika_dust_*")) == existing
+                    assert list(addon.dust.generated(sc)) == [obj] and density(36).activeVoxelCount()
+                try:
+                    with addon.dust.install(settings, output, sc, 1, 1):
+                        raise RuntimeError("rigid import failed")
+                except RuntimeError as exc:
+                    assert str(exc) == "rigid import failed"
+                assert set(project.glob("physika_dust_*")) == existing
+                # An interrupted publisher can already have replaced the blend.
+                try:
+                    with addon.dust.install(settings, output, sc, 1, 1) as commit:
+                        commit()
+                        raise InterruptedError
+                except InterruptedError:
+                    pass
+                published, = set(project.glob("physika_dust_*")) - existing
+                assert (published / "dust_0000001.vdb").is_file()
+                existing.add(published)
                 assert folder.is_dir()
+                assert list(addon.dust.generated(sc)) == [obj] and density(36).activeVoxelCount()
+                old_chips, = addon.chips.generated(sc)
+
+                def failed_save(report, commit_dust):
+                    new_chips, = addon.chips.generated(sc)
+                    assert new_chips != old_chips
+                    assert sc[addon.chips.CACHE]["Splinters"]["mesh"] == new_chips.data
+                    assert sc.rigidbody_world.point_cache.is_baked
+                    assert obj not in list(addon.dust.generated(sc))
+                    raise OSError(errno.ENOSPC, "save failed")
+
+                original = Path(path).read_bytes()
+                chip_dirs = set(project.glob("physika_debris_*"))
+                try:
+                    addon.bake_project(sc, Path(path), failed_save)
+                    raise AssertionError("Ignored save failure")
+                except RuntimeError as exc:
+                    assert exc.code == "bake.disk" and exc.report["estimate"]["bytes"] > 0
+                assert not sc.rigidbody_world.point_cache.is_baked
+                assert set(project.glob("physika_debris_*")) == chip_dirs
+                assert list(addon.chips.generated(sc)) == [old_chips]
+                assert sc[addon.chips.CACHE]["Splinters"]["mesh"] == old_chips.data
+                assert Path(path).read_bytes() == original
+                assert set(project.glob("physika_dust_*")) == existing
+                assert folder.is_dir()
+                assert list(addon.dust.generated(sc)) == [obj] and density(36).activeVoxelCount()
+            if material != 'GLASS':
+                if material != "WOOD":
+                    assert addon.remove("smoke", smoke_row["name"])
+                assert bpy.ops.physika.bake() == {'FINISHED'}
+                assert sum(o.type == 'VOLUME' for o in sc.objects) == int(material == "WOOD")
+                assert density(36).activeVoxelCount()
+                if material == "WOOD":
+                    folder = Path(bpy.path.abspath(next(addon.dust.generated(sc)).data.filepath)).parent
+                    assert folder.is_dir()
         chips, = addon.chips.generated(sc)
         group_name = chips.modifiers["Debris"].node_group.name
         chips.modifiers["Debris"].name = "Renamed"
@@ -1628,8 +2239,106 @@ def fracture_checks(root):
         assert group_name not in bpy.data.node_groups
         assert mesh_name not in bpy.data.meshes and mat_name not in bpy.data.materials
         assert not any(o.type == 'VOLUME' for o in sc.objects)
-        assert density(36).activeVoxelCount()
+        if not report["gas_skipped"]:
+            assert density(36).activeVoxelCount()
     print("PASS fracture materials, impact and playback", flush=True)
+
+
+def program_checks(root):
+    bpy.ops.wm.read_homefile(use_empty=True)
+    sc = bpy.context.scene
+    sc.gravity = (0, 0, 0)
+    sc.frame_end = 6
+    body = rigid_cube()
+    anchor = rigid_cube((5, 0, 0), kind='PASSIVE')
+    sc.rigidbody_world.point_cache.frame_end = 6
+    assert addon.help("force")["ok"]
+    addon.force(body, "inputs.k * (bodies.anchor.position - p.position)",
+                bodies={"anchor": anchor}, inputs={"k": 2}, name="pull")
+    bpy.ops.wm.save_as_mainfile(filepath=str(root / "program.blend"))
+    addon.bake()
+    sc.frame_set(6)
+    assert body.matrix_world.translation.x > .1
+    assert addon.remove("force", "pull")
+    print("PASS declared force program", flush=True)
+
+
+def gas_visibility_checks(root):
+    from contextlib import contextmanager
+    import openvdb
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    bpy.ops.object.quick_smoke()
+    scene, domain = bpy.context.scene, bpy.context.object
+    other = scene.view_layers.new("Hidden")
+    domain.hide_set(True, view_layer=other)
+    grid = openvdb.FloatGrid()
+    grid.name = "density"
+    grid.fill((0, 0, 0), (1, 1, 1), 1)
+    path = root / "gas0001.vdb"
+    openvdb.write(str(path), grids=[grid])
+    gas = addon.manta_import
+    shared = bpy.data.scenes.new("Shared")
+    shared.collection.objects.link(domain)
+    try:
+        gas.install_volume(scene, domain, path, 1, 1)
+    except ValueError as exc:
+        assert "single-user" in str(exc)
+    else:
+        raise AssertionError("Hid a domain in a second scene")
+    assert not domain.hide_viewport and not domain.hide_render
+    shared.collection.objects.unlink(domain)
+    instance = bpy.data.objects.new("Instance", None)
+    shared.collection.objects.link(instance)
+    instance.instance_type = 'COLLECTION'
+    collection = bpy.data.collections.new("Instanced")
+    scene.collection.children.link(collection)
+    collection.objects.link(domain)
+    domain.modifiers[-1].domain_settings.fluid_group = collection
+    gas._check_owner(scene, domain)
+    instance.instance_collection = collection
+    try:
+        gas.install_volume(scene, domain, path, 1, 1)
+    except ValueError as exc:
+        assert "non-instanced" in str(exc)
+    else:
+        raise AssertionError("Hid an instanced domain")
+    bpy.data.objects.remove(instance, do_unlink=True)
+    bpy.data.collections.remove(collection)
+    bpy.data.scenes.remove(shared)
+    volume = gas.install_volume(scene, domain, path, 1, 1)
+    new = scene.view_layers.new("New")
+    new.update()
+    assert not domain.visible_get(view_layer=new) and volume.visible_get(view_layer=new)
+    assert volume.hide_get(view_layer=other)
+    domain.hide_viewport = domain.hide_render = False
+    domain.hide_set(False)
+    key = "_physika_gas_" + volume["physika_domain_hidden"]
+    detach = addon.dust.detached
+
+    @contextmanager
+    def fail(links):
+        with detach(links):
+            yield
+            raise RuntimeError("abort install")
+
+    with patch.object(addon.dust, "detached", fail):
+        try:
+            gas.install_volume(scene, domain, path, 1, 1)
+        except RuntimeError as exc:
+            assert str(exc) == "abort install"
+        else:
+            raise AssertionError("Expected failed rebake")
+    assert list(gas.playback(scene)) == [volume] and volume.hide_get(view_layer=other)
+    assert not domain.hide_get() and not domain.hide_render and not domain.hide_viewport
+    assert key in bpy.context.view_layer and key not in new
+    volume = gas.install_volume(scene, domain, path, 1, 1)
+    assert domain.hide_viewport and domain.hide_render
+    gas.restore(scene, [(volume, scene.collection)])
+    assert not domain.hide_viewport and not domain.hide_render and not domain.hide_get()
+    assert domain.hide_get(view_layer=other) and not domain.hide_get(view_layer=new)
+    assert all(key not in layer for layer in scene.view_layers)
 
 
 def field_checks(root):
@@ -2208,7 +2917,8 @@ def follower_checks(root):
             initial = packed(path)
         else:
             assert packed(path) == initial
-        assert Reader(path).manifest["rigid"] == dict(substeps=2, iterations=3)
+        assert Reader(path).manifest["rigid"] == dict(
+            substeps=2, iterations=3, friction_combine="product", restitution_combine="product")
         assert column(path, "substeps", "<u4", "world", 25)[0] == 20
         assert column(path, "iterations", "<u4", "world", 25)[0] == 21
         assert np.allclose(shape_data(path, tray), [1, .5, .5])
@@ -2373,7 +3083,11 @@ def check(name, root):
     with patch.object(addon.cache, "populate", capture_files):
         assert bpy.ops.physika.bake() == {'FINISHED'}
     assert w.enabled and w.point_cache.is_baked and not w.point_cache.use_disk_cache
-    assert snapshot(sc) == before
+    installed = snapshot(sc)
+    if name == "mesh":
+        installed.pop(sc[addon.cache.SYNC].name)
+        assert "upper floor" in sc.rigidbody_world.collection.all_objects
+    assert installed == before
     assert np.isfinite(ref).all()
     slots = {o: i for i, o in enumerate(w.collection.all_objects)}
     indices = [slots[o] for o in bodies]
@@ -2418,6 +3132,10 @@ def check(name, root):
         sc = bpy.context.scene
         point = sc.rigidbody_world.point_cache
         assert sc.rigidbody_world.enabled and point.is_baked and not point.use_disk_cache
+        if name == "mesh":
+            assert "upper floor" in sc.rigidbody_world.collection.all_objects
+            sc.frame_set(first)
+            sc.frame_set(first + 1)
         for f in (last, first + 5, last - 1):
             sc.frame_set(f)
             for i, key in enumerate(names):
@@ -2433,6 +3151,10 @@ def check(name, root):
     sc.frame_set(first)
     assert set(bpy.data.actions.keys()) == actions, bpy.data.actions.keys()[:5]
     assert snapshot(sc) == before
+    if name == "mesh":
+        assert "upper floor" in sc.rigidbody_world.collection.all_objects
+        assert sc.objects["upper floor"].rigid_body.mesh_source == 'DEFORM'
+        assert addon.cache.SYNC not in sc
     print("PASS", name, flush=True)
 
 
@@ -2442,17 +3164,23 @@ if __name__ == "__main__":
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        scenes = root / "scenes"
+        shared = os.environ.get("PHYSIKA_TEST_SCENES")
+        scenes = Path(shared) if shared else root / "scenes"
         cases = ["dominoes-1k", "glued-1k", "bridge-500", "wall-2k", "pile-10k"]
-        subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1",
-                        "--python", generator, "--", scenes, *cases], check=True)
+        if not shared:
+            subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1",
+                            "--python", generator, "--", scenes, *cases], check=True)
         if os.name == "posix":
             addon.ENGINE.chmod(0o644)
+        cloth_stress_checks(root)
+        cloth_modifier_checks(root)
         panel_checks()
         intent_checks(root)
         fracture_surface_checks()
         impact_checks(root)
         fracture_checks(root)
+        explosion_checks(root)
+        fluted_drum(root)
         fracture_geometry_checks()
         if os.name == "posix":  # Bake also restores execute permission independently.
             addon.ENGINE.chmod(0o644)
@@ -2461,9 +3189,12 @@ if __name__ == "__main__":
         hierarchy_checks(root)
         sampling_checks(root)
         animated_settings_checks(root)
+        program_checks(root)
+        gas_visibility_checks(root)
         field_checks(root)
         scene_checks(root)
-        engine_checks(root)
+        if not shared:  # The Unix suite runs this once in its own installed profile.
+            engine_checks(root)
         format_check(root)
         library_checks(root)
         concave_checks(root)

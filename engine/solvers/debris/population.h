@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "solvers/rigid/solver.h"
-#include "core/ids.h"
+#include "trail.h"
 
 namespace physika::debris {
-struct ColliderMotion { dust::XYZ p, v, w; };
+struct ColliderMotion { dust::XYZ v, w; };
 using Birth = std::function<core::Id(const dust::Event &, size_t, uint32_t)>;
 class Population {
   struct Data;
@@ -16,7 +16,8 @@ class Population {
   uint64_t allocated() const;
   uint32_t size() const;
   void begin(const Frame &);
-  void advance(size_t substep, const Frame &, const std::vector<ColliderMotion> &);
+  void advance(size_t substep, const Frame &, const std::vector<ColliderMotion> &,
+               std::vector<Trail>* trails = nullptr);
   void emit(std::vector<dust::Event> &, uint32_t, const Birth &, uint64_t limit);
   void publish(int64_t tick, core::Table &);
 };

@@ -51,6 +51,7 @@ class Link:
     threshold: float
     pose: str
     axes: str = ""
+    area: float = 0.
 
 
 @dataclass(frozen=True)
@@ -184,7 +185,7 @@ def write(path, world, *rows):
             w.tables["pieces"]["material"][i] = schema.PLAYBACK.index(materials[key])
     for i, (key, link) in enumerate(links.items()):
         settings = joint_settings(link.kind, link.enabled, link.nocoll, link.breaking, link.threshold, link.axes)
-        w.joint(key, i, link.kind, link.a, link.b, values(link.pose), settings)
+        w.joint(key, i, link.kind, link.a, link.b, values(link.pose), settings, link.area)
     for frame, key, enabled, nocoll, breaking, threshold, *axes in groups["joint"]:
         settings = joint_settings(links[key].kind, enabled, nocoll, breaking, threshold, *axes or [""])
         w.sample(frame, "joint", w.link(key), *settings)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "state.h"
+#include <Jolt/Geometry/Indexify.h>
 #include <limits>
 #include "iterations.h"
 #include "inertia.h"
@@ -51,7 +52,7 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
                       rotation.GetXYZ() != Vec3::sZero();
           mass.ScaleToMass(it->second.material_mass);
           if (!std::isfinite(mass.mInertia.GetDiagonal3().ReduceMax()))
-            throw std::runtime_error(std::to_string(b.id) + ": compound mesh inertia exceeds float range at material density");
+            throw CollisionError(b.id, "compound mesh inertia exceeds float range at material density");
         }
         mass.Rotate(Mat44::sRotation(rotation));
         Vec3 center = origin + rotation * leaf->GetCenterOfMass();
@@ -61,7 +62,7 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
       }
     }
     auto result = compound.Create();
-    if (!result.IsValid()) throw std::runtime_error(std::to_string(b.id) + ": invalid compound shape");
+    if (!result.IsValid()) throw CollisionError(b.id, "invalid compound shape");
     // Jolt weights children by collision volume. Recompute in the material
     // frame when a child's collision pieces differ from its source solid.
     if (integrated && total > 0) {
@@ -123,7 +124,7 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
       // Jolt culls back faces in both the solver and LinearCast. Keep
       // opposite windings in separate BVHs so a shared edge still has
       // two neighbours (four would force every internal edge active).
-      TriangleList triangles, reversed;
+      TriangleList triangles;
       StaticCompoundShapeSettings shells;
       auto vertex = [&](size_t j) {
         return Vec3(b.shape->data[j] * b.xf.s[0], b.shape->data[j+1] * b.xf.s[1], b.shape->data[j+2] * b.xf.s[2]);
@@ -135,12 +136,17 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
             shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MarginShape(a, mid, c, margin));
         } else {
           triangles.emplace_back(a, mid, c);
-          reversed.emplace_back(a, c, mid);
         }
       }
       if (margin == 0) {
-        shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(triangles));
-        shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(reversed));
+        // Share identical endpoints only. Jolt's default 0.1 mm weld
+        // collapses short edges even on otherwise large triangles.
+        VertexList vertices;
+        IndexedTriangleList faces;
+        Indexify(triangles, vertices, faces, 0);
+        shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(vertices, faces));
+        for (auto &face : faces) std::swap(face.mIdx[1], face.mIdx[2]);
+        shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(std::move(vertices), std::move(faces)));
       }
       r = shells.Create();
     } else if (b.shape->kind == "MESH") {
@@ -180,10 +186,10 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
       hull.mMaxErrorConvexRadius = stats.slop / unit;
       r = hull.Create();
     } else {
-      throw std::runtime_error(std::to_string(b.id) + ": unsupported collision shape " + b.shape->kind);
+      throw CollisionError(b.id, "unsupported collision shape " + b.shape->kind);
     }
     if (!r.IsValid()) {
-      throw std::runtime_error(std::to_string(b.id) + ": could not build its collision shape (" +
+      throw CollisionError(b.id, std::string("could not build its collision shape (") +
                                (r.HasError() ? r.GetError().c_str() : "no shape") + ")");
     }
     if (margin > 0 && b.shape->kind == "CONVEX_HULL")
@@ -204,7 +210,7 @@ MassProperties Solver::State::dynamic_mass(const Shape *shape, float value, uint
   const bool bounds_inertia = mass.mMass == 0;
   if (!bounds_inertia) {
     if (!(mass.mMass > 0 && std::isfinite(mass.mMass)))
-      throw std::runtime_error(std::to_string(id) + ": invalid collision mass");
+      throw CollisionError(id, "invalid collision mass");
     mass.ScaleToMass(value);
   } else {
     // btPolyhedralConvexShape uses the local AABB even for planar hulls.
@@ -229,8 +235,13 @@ MassProperties Solver::State::dynamic_mass(const Shape *shape, float value, uint
       !(moments.GetZ() >= std::numeric_limits<float>::min() &&
         (!assembled || moments.GetZ() > moments.GetX() * precision) &&
         std::isfinite(moments.GetX())))
-    throw std::runtime_error(std::to_string(id) + ": principal inertia outside solver precision; check thickness and separation of solids");
+    throw CollisionError(id, "principal inertia outside solver precision; check thickness and separation of solids");
   return mass;
+}
+
+static bool contains_mesh(const PieceSetup &piece) {
+  return piece.shape->kind == "MESH" ||
+         (piece.children && std::any_of(piece.children->begin(), piece.children->end(), contains_mesh));
 }
 
 void Solver::State::add_body(uint i, const float *v, const float *w) {
@@ -240,7 +251,7 @@ void Solver::State::add_body(uint i, const float *v, const float *w) {
   auto shape = make_shape(b, margin, dynamic);
   auto center = shape->GetCenterOfMass();
   if (center.IsNaN() || !std::isfinite(center.Abs().ReduceMax()))
-    throw std::runtime_error(std::to_string(b.id) + ": non-finite collision centre");
+    throw CollisionError(b.id, "non-finite collision centre");
   const auto &ps = sys.GetPhysicsSettings();
   auto &bi = sys.GetBodyInterfaceNoLock();
   const float dt = settings.step_seconds();
@@ -248,6 +259,7 @@ void Solver::State::add_body(uint i, const float *v, const float *w) {
 
   BodyCreationSettings s(shape, RVec3(b.xf.p[0], b.xf.p[1], b.xf.p[2]), to_quat(b.xf), mt,
                          mt == EMotionType::Static ? Layers::NON_MOVING : Layers::MOVING);
+  s.mEnhancedInternalEdgeRemoval = !dynamic && contains_mesh(b);
   if (mt == EMotionType::Dynamic) {
     s.mLinearVelocity = Vec3(v[0],v[1],v[2]);
     s.mAngularVelocity = Vec3(w[0],w[1],w[2]);
@@ -261,17 +273,15 @@ void Solver::State::add_body(uint i, const float *v, const float *w) {
   MassProperties mass;
   if (dynamic) {
     mass = dynamic_mass(shape, b.mass, b.id);
-    // LinearCast requires a positive minimum leaf radius. A planar leaf
-    // contributes no mass but can still collide in a solid compound.
-    // A single translational time of impact for an entire concavity
-    // arrests unrelated contacts on other leaves (e.g. opposite links).
     bool mesh = mesh_mass.count(shape) != 0;
-    if (!mesh && shape->GetInnerRadius() > 0) s.mMotionQuality = EMotionQuality::LinearCast;
+    s.mMotionQuality = quality(shape);
     // Slender hulls can roll deep into a face under load. Give the
     // position solver more passes to recover before the next rotation.
     if (b.shape->kind == "CONVEX_HULL" || mesh) s.mNumPositionStepsOverride = 6;
     s.mNumVelocityStepsOverride = velocity_override(shape, settings.iterations);
-    if (mesh) s.mUseManifoldReduction = false;
+    // Preserve each child's support patch. A single four-point manifold
+    // can discard load-bearing feet in favour of separated outer faces.
+    if (mesh || b.shape->kind == "COMPOUND") s.mUseManifoldReduction = false;
     s.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
     s.mMassPropertiesOverride = mass;
     if (mass.mInertia.GetDiagonal3().ReduceMin() == 0)
@@ -291,7 +301,7 @@ void Solver::State::add_body(uint i, const float *v, const float *w) {
   // Bullet's DISABLE_DEACTIVATION prevents entering ISLAND_SLEEPING.
   bool asleep = mt == EMotionType::Dynamic && b.deact && b.start_deact;
   ids[i] = bi.CreateAndAddBody(s, mt == EMotionType::Static || asleep ? EActivation::DontActivate : EActivation::Activate);
-  if (ids[i].IsInvalid()) throw std::runtime_error(std::to_string(b.id) + ": Jolt could not create the body");
+  if (ids[i].IsInvalid()) throw CollisionError(b.id, "Jolt could not create the body");
   if (dynamic && mass.mInertia.GetDiagonal3().ReduceMin() == 0)
     set_mass(sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i])->GetMotionProperties(), mass, EAllowedDOFs::All);
   // The position solver can displace a body by this much per contact
@@ -318,8 +328,9 @@ void Solver::State::reshape(size_t i) {
   // only to this body and must not leave dangling mass entries.
   if (b.shape->kind == "MESH" && b.becomes_dynamic() && transient_meshes.insert(i).second == false)
     mesh_mass.erase(prior.GetPtr());
+  // A new shape can make first contact before this sleeper has ever moved.
+  glue->before_reshape(i);
   bi.SetShape(id, shape, false, EActivation::Activate);
-  if (!settings.dust.empty()) solids.replace(i, *shape);
   if (settings.debris > 0) chip_solids.replace(i, *shape);
   if (b.kinematic) {
     auto panel = std::lower_bound(panel_ids.begin(), panel_ids.end(), i);
@@ -340,7 +351,7 @@ void Solver::State::reshape(size_t i) {
   }
   if (b.becomes_dynamic()) {
     auto *motion = sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i])->GetMotionProperties();
-    bi.SetMotionQuality(ids[i], !mesh_mass.count(shape) && shape->GetInnerRadius() > 0 ? EMotionQuality::LinearCast : EMotionQuality::Discrete);
+    bi.SetMotionQuality(ids[i], quality(shape));
     set_mass(motion, dynamic_mass(shape, b.mass, b.id), motion->GetAllowedDOFs());
   }
   // A shrinking support can leave sleeping bodies outside its new bounds.
@@ -366,7 +377,7 @@ void Solver::State::apply_changes(int frame) {
   auto it = changes.find(frame);
   if (it == changes.end()) return;
   auto &change = it->second;
-  for (auto &[index, field] : change.fields) fields.insert_or_assign(index, ActiveField(std::move(field)));
+  for (auto &[index, field] : change.fields) fields.insert_or_assign(index, std::move(field));
   for (auto &[i, mesh] : change.meshes) {
     bodies[i].shape = std::make_shared<CollisionShape>(std::move(mesh));
     reshape(i);
@@ -392,6 +403,8 @@ void Solver::State::apply_changes(int frame) {
   if (previous_iterations != settings.iterations) {
     auto ps = sys.GetPhysicsSettings();
     ps.mNumVelocitySteps = settings.iterations;
+    for (auto &joint : sys.GetConstraints())
+      joint->SetNumVelocityStepsOverride(iteration_override(settings.iterations));
     sys.SetPhysicsSettings(ps);
   }
   if (gravity_changed) {
@@ -423,9 +436,15 @@ void Solver::State::apply_changes(int frame) {
     }
     float dt = settings.step_seconds();
     if (!body->IsStatic() && dt > 0 && (previous_dt != dt || sample != change.materials.end())) {
-      auto *motion = body->GetMotionProperties();
-      motion->SetLinearDamping(damping_for_step(b.lin_damp, dt));
-      motion->SetAngularDamping(damping_for_step(b.ang_damp, dt));
+      float linear = damping_for_step(b.lin_damp, dt), angular = damping_for_step(b.ang_damp, dt);
+      // Every member can become a representative after fracture. Only
+      // the current representative controls the shared motion properties.
+      glue->update_damping(i, linear, angular);
+      if (body->GetUserData() == i) {
+        auto *motion = body->GetMotionProperties();
+        motion->SetLinearDamping(linear);
+        motion->SetAngularDamping(angular);
+      }
     }
     if (gravity_changed || sample != change.materials.end()) refresh(ids[i]);
   };
@@ -451,6 +470,7 @@ void Solver::State::apply_changes(int frame) {
     membership(-1);
     if (old.c) sys.RemoveConstraint(old.c);
     old = std::move(next);
+    old.c->SetNumVelocityStepsOverride(iteration_override(settings.iterations));
     sys.AddConstraint(old.c);
     membership(1);
     refresh(old.a);

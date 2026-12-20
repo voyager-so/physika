@@ -2,6 +2,7 @@
 #include "intent.h"
 #include "third_party/intx.hpp"
 #include <cstring>
+#include <cmath>
 
 namespace physika::core {
 namespace {
@@ -107,6 +108,34 @@ float Rational::seconds(uint32_t subdivisions) const {
   float result;
   std::memcpy(&result, &bits, sizeof bits);
   return result;
+}
+
+double Tick::boundary(const Rational &origin, uint32_t step, uint32_t steps) const {
+  if (!steps || step>steps) invalid();
+  // (time - origin) - dt * (steps - step) / steps. Keep both
+  // subtractions exact even if the absolute times round to one float.
+  // Three 128-bit factors, a 32-bit count and binary64 rounding fit.
+  using Exact = intx::uint<512>;
+  auto a=parse(time.str()), b=parse(origin.str()), h=parse(dt.str());
+  Exact x=a.n*b.d, y=b.n*a.d, d=a.d*b.d;
+  Exact positive=(a.negative ? Exact{} : x)+(b.negative ? y : Exact{});
+  Exact negative=(a.negative ? x : Exact{})+(b.negative ? Exact{} : y);
+  Exact scale=Exact(h.d)*steps;
+  positive*=scale;
+  negative=negative*scale+d*Exact(h.n)*(steps-step);
+  if (positive==negative) return 0;
+  auto n=positive>negative ? positive-negative : negative-positive;
+  d*=scale;
+  // The smallest nonzero ratio is normal in binary64. Round its
+  // significand to nearest, ties to even, before applying the exponent.
+  int e=int(intx::clz(d))-int(intx::clz(n));
+  if ((e>=0 ? n < (d<<e) : (n<<-e) < d)) --e;
+  if (e<52) n<<=52-e;
+  else d<<=e-52;
+  auto qr=intx::udivrem(n,d);
+  uint64_t m=uint64_t(qr.quot);
+  if (2*qr.rem>d || (2*qr.rem==d && (m&1))) ++m;
+  return std::ldexp(positive>negative ? double(m) : -double(m),e-52);
 }
 
 Clock::Clock(Rational start, std::vector<Span> spans) : t0_(std::move(start)) {

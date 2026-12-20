@@ -4,6 +4,45 @@
 #include <string>
 
 namespace physika::effects {
+struct fire_profile { float area, fall, life, speed, burn, heat, cooling, soot; };
+inline constexpr fire_profile fire_profiles[] = {
+  {0.004f, 0.0f, 4.0f, 0.5f, 5.0f, 2000.0f, 0.8f, 1.2f},
+  {0.012f, 0.0f, 6.0f, 1.0f, 10.0f, 2200.0f, 0.55f, 28.0f},
+  {1.0f, 0.0f, 8.0f, 12.0f, 15.0f, 2300.0f, 0.4f, 3.0f},
+  {0.007f, 0.0f, 5.0f, 0.65f, 5.0f, 1950.0f, 0.9f, 1.6f},
+  {0.003f, 0.0f, 2.0f, 1.6f, 8.0f, 2100.0f, 0.6f, 0.65f},
+  {0.04f, 0.0f, 10.0f, 1.0f, 4.0f, 2050.0f, 1.2f, 3.2f},
+  {3.5e-06f, 0.0f, 1.0f, 0.1f, 8.0f, 1750.0f, 0.3f, 0.02f},
+};
+inline int fire_material(const std::string &name) {
+  if (name == "WOOD") return 0;
+  if (name == "GASOLINE") return 1;
+  if (name == "EXPLOSION") return 2;
+  if (name == "CAMPFIRE") return 3;
+  if (name == "TORCH") return 4;
+  if (name == "HOUSE_FIRE") return 5;
+  if (name == "CANDLE") return 6;
+  return -1;
+}
+inline bool fire_swirl_size(float v) { return v >= 0.001f && v <= 1000.0f; }
+inline bool fire_disturbance(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool fire_sharpening(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool fire_vorticity(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool fire_amount(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool fire_voxel(float v) { return v >= 0.005f && v <= 1.0f; }
+inline bool fire_blast_strength(float v) { return v >= 0.0f && v <= 1000000.0f; }
+inline bool fire_blast_speed(float v) { return v >= 0.01f && v <= 10000.0f; }
+inline bool fire_heat_rate(float v) { return v >= 0.0f && v <= 3.4028234e+38f; }
+inline bool fire_heat_rate_k_s(float v) { return v >= 0.0f && v <= 3.4028234e+38f; }
+inline bool fire_premixed(float v) { return v >= 0.0f && v <= 1.0f; }
+inline bool fire_turbulence(float v) { return v >= 0.0f && v <= 10.0f; }
+inline bool fire_ignition(float v) { return v >= 293.0f && v <= 4000.0f; }
+inline bool fire_shredding(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool fire_start(float v) { return v >= 0.0f && v <= 86400.0f; }
+inline bool fire_duration(float v) { return v >= 0.0f && v <= 86400.0f; }
+inline bool fire_wind_x(float v) { return v >= -100.0f && v <= 100.0f; }
+inline bool fire_wind_y(float v) { return v >= -100.0f && v <= 100.0f; }
+inline bool fire_wind_z(float v) { return v >= -100.0f && v <= 100.0f; }
 struct debris_profile { float length, width, thickness, count, launch, restitution, friction; };
 inline constexpr debris_profile debris_profiles[] = {
   {0.038f, 0.74f, 0.49f, 12.0f, 0.43f, 0.31f, 0.58f},
@@ -22,13 +61,23 @@ inline constexpr smoke_profile smoke_profiles[] = {
   {0.18f, 0.16f, 2.6f},
   {0.065f, 0.28f, 1.7f},
   {0.018f, 0.55f, 0.85f},
+  {0.11f, 0.24f, 2.0f},
+  {0.3f, 0.22f, 6.0f},
+  {0.08f, 0.0f, 0.65f},
 };
 inline int smoke_material(const std::string &name) {
   if (name == "CONCRETE") return 0;
   if (name == "WOOD") return 1;
   if (name == "GLASS") return 2;
+  if (name == "DEBRIS") return 3;
+  if (name == "DEMOLITION") return 4;
+  if (name == "STEAM") return 5;
   return -1;
 }
+inline bool smoke_swirl_size(float v) { return v >= 0.001f && v <= 1000.0f; }
+inline bool smoke_disturbance(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool smoke_sharpening(float v) { return v >= 0.0f && v <= 100.0f; }
+inline bool smoke_vorticity(float v) { return v >= 0.0f && v <= 100.0f; }
 inline bool smoke_amount(float v) { return v >= 0.0f && v <= 100.0f; }
 inline bool smoke_voxel(float v) { return v >= 0.01f && v <= 1.0f; }
 inline bool smoke_turbulence(float v) { return v >= 0.0f && v <= 10.0f; }

@@ -74,7 +74,6 @@ void Solver::State::spawn(const ImpactCut &cut, const std::vector<fracture::Part
     constexpr float zero[3]{};
     add_body(uint(j),zero,zero);
     roots.push_back(roots[i]);
-    if (!settings.dust.empty()) solids.add(body(j), bodies[j],end);
     if (settings.debris > 0) chip_solids.add(body(j), bodies[j], end);
     live_shards.insert(j);
     births.push_back({j,i,roots[i],bodies[j].mass,part});
@@ -83,7 +82,6 @@ void Solver::State::spawn(const ImpactCut &cut, const std::vector<fracture::Part
 
 void Solver::State::retire(size_t i, int end) {
   auto &parent = *sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i]);
-  if (!settings.dust.empty()) solids.retire(i,parent,end);
   if (settings.debris > 0) chip_solids.retire(i,parent,end);
   sys.GetBodyInterfaceNoLock().RemoveBody(ids[i]);
   live_shards.erase(i);
@@ -163,7 +161,10 @@ void Solver::State::split(int tick, int end) {
     size_t first = bodies.size();
     float total = 0;
     Vec3 offset = Vec3::sZero();
-    impacts.push_back({tick, end, i, cut.point, cut.energy, origin, q});
+    // ImpactCut is checkpointed verbatim. GetPosition's spare SIMD lane
+    // can differ after restore, so construct the canonical XYZ vector.
+    impacts.push_back({tick, end, i, cut.point, cut.energy,
+                       Vec3(origin.GetX(), origin.GetY(), origin.GetZ()), q});
     spawn(impacts.back(), parts);
     for (size_t j = first; j < bodies.size(); ++j) {
       total += bodies[j].mass;
@@ -225,6 +226,14 @@ void Solver::State::split(int tick, int end) {
     auto as_xyz = [](Vec3 p) -> dust::XYZ { return {p.GetX(),p.GetY(),p.GetZ()}; };
     dust::Event event{as_xyz(point), as_xyz(parent.GetPointVelocity(point)),
                       float(2*cut.energy/cut.impulse), 1.f, -1, bodies[i].chip_material};
+    for (size_t j=0; j<parts.size(); ++j) {
+      for (auto p : parts[j]->fresh_sites) {
+        Vec3 x = origin + q * Vec3(float(p[0]),float(p[1]),float(p[2]));
+        event.rim.push_back(as_xyz(x));
+        event.site_velocity.push_back(as_xyz(body(first+j).GetPointVelocity(x)));
+        event.site_area = float(parts[j]->sample_area);
+      }
+    }
     event.a = i;
     event.b = cut.other;
     event.impulse = cut.impulse;
@@ -234,6 +243,7 @@ void Solver::State::split(int tick, int end) {
     retire(i, end);
     ++stats.broken;
   }
+  glue->assign_cut_work();
   glue->track_impacts();
 }
 }  // namespace physika::rigid

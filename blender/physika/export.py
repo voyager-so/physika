@@ -142,7 +142,7 @@ def transform_animation():
     return targets
 
 
-def validate(sc, bodies, constraints, warnings, targets):
+def validate(sc, bodies, constraints, warnings, targets, rows):
     errors = Counter()
     w = sc.rigidbody_world
     cache = w.point_cache
@@ -201,7 +201,7 @@ def validate(sc, bodies, constraints, warnings, targets):
             warnings["collision geometry sampled only at the start frame"].append(o.name)
         if shape == 'CONE':
             warnings[shape + " as convex hull"].append(o.name)
-    if not dynamic:
+    if not dynamic and not any(row["kind"] == "fire" for row in rows):
         errors["world without dynamic bodies"] += 1
     valid = []
     for o in constraints:
@@ -223,8 +223,21 @@ def validate(sc, bodies, constraints, warnings, targets):
     return dynamic, valid, recorded, observed, rescaled, parented, plain and not parented
 
 
-def joint_values(c):
-    force = c.breaking_threshold * 240 if c.use_breaking else float("inf")
+def step_seconds(scene):
+    """Bullet applies breaking impulses once per simulated substep."""
+    world = scene.rigidbody_world
+    steps = (world.substeps_per_frame if world else
+             bpy.types.RigidBodyWorld.bl_rna.properties["substeps_per_frame"].default)
+    # A paused clock has no impulse step. Use the unscaled authored rate.
+    scale = (world.time_scale or 1.) if world else 1.
+    return scene.render.fps_base * scale / (scene.render.fps * steps)
+
+
+def joint_values(obj, dt):
+    c = obj.rigid_body_constraint
+    if c.type == 'FIXED':
+        dt = obj.get("physika_bond_step", dt)
+    force = c.breaking_threshold / dt if c.use_breaking else float("inf")
     motors = [(getattr(c, 'use_motor_' + axis), getattr(c, 'motor_' + axis + '_target_velocity'),
                getattr(c, 'motor_' + axis + '_max_impulse')) if c.type == 'MOTOR' else (0, 0, 0)
               for axis in ('lin', 'ang')]
@@ -323,6 +336,10 @@ def geometry(o, shape, xf, evaluated, name, bounds, body_type=None):
         return result
     if shape == 'CONVEX_HULL' and not me.vertices:
         raise ValueError(f"{name}: convex hull has no vertices")
+    return mesh_geometry(me, shape, xf, name, body_type or o.rigid_body.type)
+
+
+def mesh_geometry(me, shape, xf, name, body_type):
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
     # Fold reflection into the vertices before exporting positive scale.
@@ -338,7 +355,7 @@ def geometry(o, shape, xf, evaluated, name, bounds, body_type=None):
         # GImpact gives equal weight to each indexed vertex, including
         # disconnected vertices that triangle soup alone cannot represent.
         params = dict(data=vertices[indices].ravel())
-        if (body_type or o.rigid_body.type) == 'ACTIVE':
+        if body_type == 'ACTIVE':
             params["mean_square"] = tuple(np.mean(np.square(vertices, dtype=np.float64), axis=0))
         return shape, params
     return shape, dict(data=co)
@@ -458,6 +475,50 @@ def independent(obj):
             and not ad.drivers and not ad.nla_tracks)
 
 
+def action_bindings(ad):
+    def clips(items):
+        for strip in items:
+            if strip.type == 'CLIP':
+                yield strip
+            elif strip.type == 'META':
+                yield from clips(strip.strips)
+
+    yield ad
+    for track in ad.nla_tracks:
+        yield from clips(track.strips)
+
+
+def action_curves(action, slot):
+    for layer in action.layers:
+        for strip in layer.strips:
+            bag = strip.channelbag(slot)
+            if bag:
+                yield from bag.fcurves
+
+
+def redirect_animation(ad, destination, remember):
+    if not ad:
+        return
+    for fc in ad.drivers:
+        path = destination(fc)
+        if path != fc.data_path:
+            fc.data_path = path
+
+    for binding in action_bindings(ad):
+        action, slot = binding.action, binding.action_slot
+        if not action or not slot:
+            continue
+        paths = {fc.data_path: destination(fc) for fc in action_curves(action, slot)}
+        if any(src != dst for src, dst in paths.items()):
+            duplicate = action.copy()
+            remember(action, duplicate)
+            new_slot = duplicate.slots[slot.identifier]
+            for fc in action_curves(duplicate, new_slot):
+                fc.data_path = paths[fc.data_path]
+            binding.action = duplicate
+            binding.action_slot = new_slot
+
+
 def sampling_scene(scene, layer, actions, modifier_paths=None):
     # Scene.objects walks the original collection even on an evaluated
     # scene. Route writes through the view layer's evaluated object bases.
@@ -486,34 +547,6 @@ def sampling_scene(scene, layer, actions, modifier_paths=None):
                 return f'view_layers["{bpy.utils.escape_identifier(layer)}"].objects["{name}"]{path[i:]}'
         return path
 
-    def curves(action, slot):
-        for layer in action.layers:
-            for strip in layer.strips:
-                bag = strip.channelbag(slot)
-                if bag:
-                    yield from bag.fcurves
-
-    def redirect(binding):
-        action, slot = binding.action, binding.action_slot
-        if not action or not slot:
-            return
-        paths = {fc.data_path: destination(fc) for fc in curves(action, slot)}
-        if any(src != dst for src, dst in paths.items()):
-            duplicate = action.copy()
-            actions.append(duplicate)
-            new_slot = duplicate.slots[slot.identifier]
-            for fc in curves(duplicate, new_slot):
-                fc.data_path = paths[fc.data_path]
-            binding.action = duplicate
-            binding.action_slot = new_slot
-
-    def strips(items):
-        for strip in items:
-            if strip.type == 'CLIP':
-                redirect(strip)
-            elif strip.type == 'META':
-                strips(strip.strips)
-
     try:
         # Resolve animation targets only once world-only members have
         # evaluated bases. The links belong to the temporary master collection.
@@ -531,15 +564,7 @@ def sampling_scene(scene, layer, actions, modifier_paths=None):
                             sample.collection.objects.link(o)
                             names.add(o.name)
                             added.add(o)
-        if not ad:
-            return sample
-        for fc in ad.drivers:
-            path = destination(fc)
-            if path != fc.data_path:
-                fc.data_path = path
-        redirect(ad)
-        for track in ad.nla_tracks:
-            strips(track.strips)
+        redirect_animation(ad, destination, lambda old, new: actions.append(new))
         return sample
     except Exception:
         remove_sample(sample, actions)
@@ -634,7 +659,9 @@ def export(sc, path, warn, rows=()):
     w = sc.rigidbody_world
     if not w or not w.collection:
         validate_targets(sc, {}, rows, set())
-        raise ValueError("Add a rigid body world with active bodies first")
+        raise ValueError("Add a rigid body world with active bodies first. For an existing Fluid domain, "
+                         "make it active and run bpy.ops.physika.bake_gas() for gas or liquid. "
+                         "For a Cloth modifier use bpy.ops.physika.bake_cloth().")
     members, locks, roots, compound = world_members(w.collection)
     slots = len(roots)
     constraints = sorted((o for o in w.constraints.all_objects if o.rigid_body_constraint),
@@ -652,7 +679,7 @@ def export(sc, path, warn, rows=()):
                 warnings["compound children fixed relative to parent at start"].append(o.name)
     ids = {o: i for i, o in enumerate(bodies)}
     candidates, constraints, recorded, observed, rescaled, parented, plain = validate(
-        sc, ids, constraints, warnings, targets)
+        sc, ids, constraints, warnings, targets, rows)
     # Reject impossible targets before reserving memory or evaluating geometry.
     # In a fully sampled scene a Fixed bond can switch on later in the range.
     bonds = set()
@@ -816,11 +843,13 @@ def export(sc, path, warn, rows=()):
                     if f != f0 and previous[o] != value:
                         writer.sample(f, "material", writer.piece(o), *value)
                     previous[o] = value
+                dt = step_seconds(graph.scene_eval)
                 for i, o in enumerate(constraints):
-                    c = o.evaluated_get(graph).rigid_body_constraint
+                    evaluated = o.evaluated_get(graph)
+                    c = evaluated.rigid_body_constraint
                     if rows and c.type == 'FIXED' and c.enabled and c.use_breaking:
                         bonds.add(o)
-                    value = joint_values(c)
+                    value = joint_values(evaluated, dt)
                     if f != f0 and previous[i] != value:
                         joint_changes.append((f, o, value))
                     previous[i] = value
@@ -900,7 +929,7 @@ def export(sc, path, warn, rows=()):
         # Even a previously unknown mode switch now has a complete history.
         modes = {o: {mode for _, mode in track.values} for o, track in tracks.items()}
         dynamic = [o for o in candidates if modes.get(o) != {1}]
-        if not dynamic:
+        if not dynamic and not any(row["kind"] == "fire" for row in rows):
             raise ValueError("Cannot bake: world without dynamic bodies in the cache range")
         if len(dynamic) != recorded:
             check_resources(path, count, slots, len(dynamic))
@@ -923,6 +952,10 @@ def export(sc, path, warn, rows=()):
         def collision_mask(collections):
             return sum(1 << i for i, enabled in enumerate(collections) if enabled)
 
+        # The convex collision proxy loses the cap triangulation, including
+        # holes. Preserve the cut mesh for surface emission in the standard
+        # prototype asset (points, indices, UVs, normals and material slots).
+        dusty = any(row["kind"] == "smoke" and row.get("amount", 1) for row in rows)
         bounds = {}
         for o in bodies:
             evaluated = o.evaluated_get(graph)
@@ -980,13 +1013,25 @@ def export(sc, path, warn, rows=()):
                                        orient=local[3:7], scale=local[7:], margin=margin))
             ancestor = nearest.get(o.parent) if o in tracks else None
             dynamic_sample = o in active and (not mode or any(m == 0 for _, m in tracks[o].values))
+            mesh = None
+            if (dusty and shape == 'CONVEX_HULL' and rb.mesh_source == 'BASE' and
+                    o.get("physika_fracture_material") and o not in collapsing_boxes):
+                base = source.data
+                triangles = np.empty(len(base.loop_triangles) * 3, "<u4")
+                base.loop_triangles.foreach_get("vertices", triangles)
+                count = len(triangles) // 3
+                mesh = writer.asset(np.asarray([len(base.vertices), count], "<u4").tobytes()
+                                    + np.asarray(data["data"], "<f4").tobytes()
+                                    + triangles.tobytes() + bytes(64 * count))
             writer.body(o, ids[o], rb, mode, dynamic_sample, xf, writer.shape(shape, data, leaves),
-                        mask, locks.get(o, 0) if o in active else 0, material(rb), ancestor)
+                        mask, locks.get(o, 0) if o in active else 0, material(rb), ancestor, mesh)
             if o in tracks:
                 writer.poses[writer.piece(o)] = (tracks[o], parent_samples.get(ancestor))
         skipped = set()
+        dt = step_seconds(graph.scene_eval)
         for i, e in enumerate(constraints):
-            c = e.evaluated_get(graph).rigid_body_constraint
+            evaluated = e.evaluated_get(graph)
+            c = evaluated.rigid_body_constraint
             a, b = e.rigid_body_constraint.object1, e.rigid_body_constraint.object2
             if a not in active and b not in active:
                 warnings["constraints without a dynamic endpoint ignored"].append(e.name)
@@ -994,9 +1039,9 @@ def export(sc, path, warn, rows=()):
                 continue
             # A joint specifies a rigid frame. The empty's display scale,
             # including reflection, is not a collision shape dimension.
-            anchor = mat_rows(e.evaluated_get(graph).matrix_world)
+            anchor = mat_rows(evaluated.matrix_world)
             anchor[7:] = [1, 1, 1]
-            writer.joint(e, i - len(skipped), c.type, a, b, anchor, joint_values(c))
+            writer.joint(e, i - len(skipped), c.type, a, b, anchor, joint_values(evaluated, dt), e.get("physika_bond_area", 0.))
         for frame, obj, settings in joint_changes:
             if obj not in skipped:
                 writer.sample(frame, "joint", writer.link(obj), *settings)

@@ -1,0 +1,4 @@
+# The system Vulkan driver keeps one-time state (pthread_once) that it never
+# frees. The loader unloads the driver with its instance, so the leak's driver
+# frames have no module name to match. Our engine has no once-initialization.
+leak:__pthread_once_slow

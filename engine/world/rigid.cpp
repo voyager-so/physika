@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "core/effects.h"
 #include "runtime.h"
+#include "field_record.h"
+#include "kernels/program_ops.h"
 #include "solvers/debris/population.h"
-#include "solvers/dust/cloud.h"
+#include "solvers/smoke/module.h"
+#include "solvers/liquid/module.h"
 #include "solvers/rigid/solver.h"
 #include <chrono>
 #include <numeric>
@@ -98,7 +101,7 @@ void validate_sample(const Table &t) {
     for (uint32_t r = 1; r < t.count(); ++r)
       check(id[r - 1] < id[r], "duplicate or unordered track target");
   };
-  if (t.schema().name == "rigid.field")
+  if (t.schema().name == "rigid.field" || t.schema().name == "fluid.field")
     ordered(t.get<uint32_t>("index"));
   else if (t.schema().name != "rigid.world")
     ordered(t.get<Id>("id"));
@@ -167,11 +170,48 @@ struct Rigid final : Module {
   std::map<size_t, std::string> field_types;
   size_t recorded = 0, chips = 0;
   int threads = 0;
+  std::vector<std::shared_ptr<smoke::Feedback>> gas, liquids;
+  struct Impulse { Vec3 linear{}, angular{}; };
+  std::vector<rigid::Solver::Front> waves;
+  std::vector<Impulse> pending;
+  void apply_pressure(const std::vector<std::shared_ptr<smoke::Feedback>> &grids, unsigned parity,
+                      const std::vector<Impulse> &arrived) {
+    // Every grid samples the same collider receiver list. Apply one
+    // combined wrench so overlapping grids share one velocity budget.
+    auto &first=grids.front()->state[parity];
+    for (size_t i=0;i<first.size();++i) {
+      auto body=first[i];
+      for (size_t j=1;j<grids.size();++j) {
+        const auto &other=grids[j]->state[parity].at(i);
+        check(other.id==body.id,"fluid receiver order");
+        for(int a=0;a<3;++a) {
+          body.impulse[a]+=other.impulse[a];
+          body.moment[a]+=other.moment[a];
+        }
+        body.closing+=other.closing;
+        body.magnitude+=other.magnitude;
+      }
+      auto index=piece_index(body.id);
+      auto blast=index<arrived.size() ? arrived[index] : Impulse{};
+      solver->pressure(index,body.impulse,body.moment,body.closing,body.magnitude,
+                       blast.linear,blast.angular);
+    }
+  }
+  void finish_interval(Generation &g) override {
+    if (liquids.empty() || !solver->settings().dt) return;
+    apply_pressure(liquids,g.serial&1,{});
+    // Positions and knots describe the completed sweep. Publish the
+    // corrected velocities and activation state before checkpointing.
+    motion(g.tables.at("pieces"),0,0);
+    if (g.tables.count("impact.poses")) shard_velocities(g.tables.at("impact.poses"));
+  }
+  bool skip_gas = false;
   bool needs_host = false;
   bool host_sampled() const override { return needs_host; }
 
   Declaration declare(const Intent &in, const WorldInfo &) const override {
     Declaration d;
+    if (skip_gas) d.grids = in.grids;  // Keep empty grids for take readers.
     d.resumable = true;
     check(in.clock.last() < INT32_MAX && in.substeps && in.substeps <= 32767 && in.iterations &&
               in.iterations <= 32767,
@@ -200,7 +240,8 @@ struct Rigid final : Module {
     }
 
     if (in.initial.count("impact.sources")) {
-      for (auto name : {"impact.births", "impact.vertices", "impact.faces", "impact.poses"}) {
+      for (auto name : {"impact.births", "impact.vertices", "impact.faces", "impact.poses", "impact.motion"}) {
+        if (std::string_view(name)=="impact.motion" && !in.schemas.count(name)) continue;
         auto &t = in.schemas.at(name);
         check(!in.initial.count(name), name);
         d.owns.push_back({name,t.columns});
@@ -208,10 +249,15 @@ struct Rigid final : Module {
     }
     auto n = in.initial.at("pieces").count();
     check(n && n < (1u << 23), "piece count");
-    d.demand.host = rigid::scratch_bytes + uint64_t(n) * 2048 + in.initial.at("links").count() * 1024ull;
+    // Estimate resident body and link storage including active solver
+    // scratch. Contact capacity is address space, touched as pairs form.
+    d.demand.host = (4ull << 20) + uint64_t(n) * 6144 + in.initial.at("links").count() * 1280ull;
+    for (auto &p : in.programs)
+      d.demand.host += FP_LIMIT*16 + 4ull*p.targets.size();
     for (auto &tr : in.tracks) {
       check(tr.tick >= 0 && tr.tick <= in.clock.last() && tr.frac == (tr.tick ? 1.f : 0.f), tr.table);
-      if (tr.table == "rigid.pose" || tr.table == "rigid.field" || tr.table == "rigid.deform")
+      if (tr.table == "rigid.load") check(tr.tick > 0 && tr.count <= n, "load interval");
+      if (streamed(tr.table))
         continue;
       check(tr.table == "rigid.world" || tr.table == "rigid.material" || tr.table == "rigid.resize" ||
                 tr.table == "rigid.joint",
@@ -231,15 +277,30 @@ struct Rigid final : Module {
   std::map<uint32_t, size_t> deformable;
   struct ShardRef { Id id; size_t source; };
   std::vector<ShardRef> shards;
-  std::map<Id, size_t> sources_by_shard;
+  std::map<Id, size_t> shard_rows;
+  size_t piece_index(Id id) const {
+    auto it = shard_rows.find(id);
+    return it == shard_rows.end() ? pieces.index(id) : pieces.ids.size()+it->second;
+  }
   size_t emitter(Id id) const {
-    auto it = sources_by_shard.find(id);
-    return it == sources_by_shard.end() ? pieces.index(id) : it->second;
+    auto it = shard_rows.find(id);
+    return it == shard_rows.end() ? pieces.index(id) : shards.at(it->second).source;
   }
   Id endpoint(size_t index) const {
     return index < pieces.ids.size() ? pieces.ids[index] : shard_id(index);
   }
   Id shard_id(size_t index) const { return shards.at(index - pieces.ids.size()).id; }
+  void shard_velocities(Table &p) {
+    auto linear=p.has("v") ? p.get<float>("v",3) : nullptr;
+    auto angular=p.has("w") ? p.get<float>("w",3) : nullptr;
+    if (!linear && !angular) return;
+    auto ids=p.get<Id>("id");
+    for (uint32_t i=0;i<p.count();++i) {
+      auto m=solver->motion(piece_index(ids[i]),-1);
+      if (linear) std::copy_n(m.v.data(),3,linear+3*i);
+      if (angular) std::copy_n(m.w.data(),3,angular+3*i);
+    }
+  }
   void publish_shards(Context &);
   struct ShardKnot {
     physika::Frame poses;
@@ -247,6 +308,9 @@ struct Rigid final : Module {
     std::vector<debris::ColliderMotion> velocities;
   };
   std::vector<ShardKnot> paths;
+  std::vector<size_t> impact_roots;
+  struct Sample { Id id; float frac; std::array<float,7> pose; debris::ColliderMotion velocity; };
+  std::vector<Sample> root_samples;
   uint64_t path_bytes = 0;
   void sample_shards(uint64_t limit) {
     // Include departing shards and vector growth before allocating a knot.
@@ -271,7 +335,7 @@ struct Rigid final : Module {
     }
     for (auto &sample : path.poses) {
       auto m = solver->motion(sample.body, -1);
-      path.velocities.push_back({{m.pose[0],m.pose[1],m.pose[2]}, m.v, m.w});
+      path.velocities.push_back({m.v, m.w});
     }
   }
   void publish(Context &);
@@ -280,12 +344,29 @@ struct Rigid final : Module {
   void admit(const Intent &) override;
   void init(Context &) override;
   StepResult step(Context &, const Tick &) override;
-  uint64_t retained() const override { return solver ? solver->shard_bytes() + path_bytes : 0; }
+  uint64_t retained() const override {
+    uint64_t bytes=waves.capacity()*sizeof(rigid::Solver::Front);
+    for (auto& w:waves) bytes+=w.open.capacity()*sizeof(rigid::Solver::Beam);
+    return solver ? bytes + solver->shard_bytes() + path_bytes + solver->contact_bytes() + pending.capacity()*sizeof(Impulse) : 0;
+  }
   int tick = 0;
   void checkpoint(Checkpoint &io, Context *restore) override {
     io(chips);
     io(shards);
-    if (restore) for (auto &s : shards) sources_by_shard.emplace(s.id, s.source);
+    io(pending);
+    size_t count=waves.size();
+    io(count);
+    if (io.reading()) {
+      io.admit(count,sizeof(size_t),sizeof(rigid::Solver::Front));
+      waves.resize(count);
+    }
+    for (auto& w:waves) {
+      io(w.outlet); io(w.origin); io(w.strength); io(w.speed); io(w.start); io(w.open);
+      if (io.reading()) for (auto& beam:w.open)
+        io.require(beam.face>=0 && beam.face<6 && std::abs(beam.u)<=1 && std::abs(beam.v)<=1 &&
+                   beam.half>0 && beam.half<=1);
+    }
+    if (restore) for (size_t i=0;i<shards.size();++i) shard_rows.emplace(shards[i].id,i);
     if (restore) tick = int(restore->next.tick.k);
     size_t cursor = 0;
     solver->checkpoint(io, tick, [&](int k) {
@@ -340,8 +421,6 @@ void Rigid::bodies(const Intent &in, RigidSetup &scene) {
     auto v = velocity + 3 * r, w = spin_rate + 3 * r;
     for (int k = 0; k < 3; ++k) {
       check(std::abs(v[k]) <= coordinate_limit && std::abs(w[k]) <= coordinate_limit, "initial velocity");
-      if (v[k] != 0 || w[k] != 0)
-        b.sampled = true;
     }
     b.id = pieces.ids[i];
     b.active = active[r];
@@ -368,7 +447,7 @@ void Rigid::bodies(const Intent &in, RigidSetup &scene) {
       tracked.push_back(i);
     if (b.recorded())
       ++recorded;
-    if (!in.records.empty() && (b.kinematic || b.recorded()))
+    if (b.kinematic || b.recorded())
       sorted.push_back(i);
     collision(b, in.assets, in.prototypes[proto[r]].collision, path, shapes);
     if (!active[r] && b.shape->kind == "MESH")
@@ -380,14 +459,16 @@ void Rigid::bodies(const Intent &in, RigidSetup &scene) {
 }
 
 void Rigid::joints(const Table &t, std::vector<LinkSetup> &out, Changes *change) {
-  static const std::array<const char *, 10> types{"FIXED",   "POINT",          "HINGE", "SLIDER", "PISTON",
-                                                  "GENERIC", "GENERIC_SPRING", "MOTOR", "FIXED",  "POINT"};
+  static const std::array<const char *, 12> types{"FIXED",   "POINT",          "HINGE", "SLIDER", "PISTON",
+                                                  "GENERIC", "GENERIC_SPRING", "MOTOR", "FIXED",  "POINT",
+                                                  "DISTANCE", "CONE_TWIST"};
   if (!change) {
     links.load(t);
     out.resize(links.rows.size());
   }
   auto enabled = t.get<uint8_t>("rigid.enabled"), nocoll = t.get<uint8_t>("rigid.nocoll");
   auto force = t.get<float>("break_force");
+  auto torque = !change && t.has("break_torque") ? t.get<float>("break_torque") : nullptr;
   auto motors = t.get<uint8_t>("rigid.motor_enabled", 2);
   auto velocity = t.get<float>("rigid.motor_velocity", 2), impulse = t.get<float>("rigid.motor_impulse", 2);
   std::array<const float *, 6> limits;
@@ -396,8 +477,21 @@ void Rigid::joints(const Table &t, std::vector<LinkSetup> &out, Changes *change)
   auto id = t.get<Id>("id");
   auto a = change ? nullptr : t.get<Id>("a"), b = change ? nullptr : t.get<Id>("b");
   auto type = change ? nullptr : t.get<uint32_t>("type");
-  auto anchor = change ? nullptr : t.get<float>("rigid.anchor_P", 3);
-  auto rotation = change ? nullptr : t.get<float>("rigid.anchor_orient", 4);
+  auto optional = [&](const char *name, int width) {
+    return !change && t.has(name) ? t.get<float>(name, width) : nullptr;
+  };
+  auto pa = optional("frame_a_P", 3), qa = optional("frame_a_orient", 4);
+  auto pb = optional("frame_b_P", 3), qb = optional("frame_b_orient", 4);
+  auto anchor = optional("rigid.anchor_P", 3), rotation = optional("rigid.anchor_orient", 4);
+  // ABI 2 Blender scenes publish derived local frames alongside their
+  // authored world anchor. Only anchor-free scenes author the local pair.
+  if (!change && t.count() && ((anchor || rotation) ? !(anchor && rotation) : !(pa && qa && pb && qb)))
+    throw Error("rigid.invalid", "Incomplete link frames",
+                "Supply both frame_a and frame_b P/orient pairs or just rigid.anchor_P and rigid.anchor_orient.", "links");
+  auto distance = optional("distance_limits", 2), swing = optional("swing_limits", 2);
+  auto twist = optional("twist_limits", 2), linear = optional("linear_target", 3);
+  auto angular = optional("angular_target", 3);
+  constexpr float pi = 3.14159265358979323846f;
   for (uint32_t n = 0; n < (change ? t.count() : links.rows.size()); ++n) {
     auto r = change ? n : links.rows[n];
     auto i = change ? links.index(id[r]) : n;
@@ -409,20 +503,56 @@ void Rigid::joints(const Table &t, std::vector<LinkSetup> &out, Changes *change)
       check(setup.bodies[c.a].recorded() || setup.bodies[c.b].recorded(),
             "constraint needs a dynamic endpoint");
       c.type = types[type[r]];
-      c.xf = transform(anchor + 3 * r, rotation + 4 * r);
+      if (torque) {
+        check(torque[r] >= 0, "break_torque");
+        c.torque = torque[r];
+        c.independent_limits = type[r] == uint32_t(Link::fixed);
+      }
+      c.local_frames = !anchor;
+      c.xf = transform((anchor ? anchor : pa) + 3 * r, (rotation ? rotation : qa) + 4 * r);
+      if (!anchor) c.frame_b = transform(pb + 3 * r, qb + 4 * r);
+      if (c.type == "DISTANCE") {
+        if (!distance || !(0 <= distance[2*r] && distance[2*r] <= distance[2*r+1] &&
+                           distance[2*r+1] <= coordinate_limit))
+          throw Error("rigid.invalid", "Invalid distance constraint",
+                      "Supply distance_limits [min, max] in metres with 0 <= min <= max within scene bounds.",
+                      "links.distance_limits");
+        std::copy_n(distance + 2*r, 2, c.distance);
+      }
+      if (c.type == "CONE_TWIST") {
+        for (int j = 0; j < 2; ++j) {
+          c.swing[j] = swing ? swing[2*r+j] : pi;
+          c.twist[j] = twist ? twist[2*r+j] : (j ? pi : -pi);
+          if (!(c.swing[j] >= 0 && c.swing[j] <= pi && std::abs(c.twist[j]) <= pi))
+            throw Error("rigid.invalid", "Invalid cone angles",
+                        "Use swing angles in [0, pi] and twist bounds in [-pi, pi] radians.", "links");
+        }
+        if (c.twist[0] > c.twist[1])
+          throw Error("rigid.invalid", "Reversed twist limits", "Order twist_limits from low to high.", "links.twist_limits");
+      }
+      if (c.type == "GENERIC_SPRING") {
+        if (linear) copy3(c.linear_target, linear + 3*r);
+        if (angular) copy3(c.angular_target, angular + 3*r);
+        for (int j = 0; j < 3; ++j)
+          if (!(std::abs(c.linear_target[j]) <= coordinate_limit && std::abs(c.angular_target[j]) <= coordinate_limit))
+            throw Error("rigid.invalid", "Invalid spring equilibrium",
+                        "Supply finite linear_target and angular_target within scene bounds.", "links");
+      }
     }
     check(force[r] >= 0 && enabled[r] <= 1 && nocoll[r] <= 1, "constraint settings");
     c.enabled = enabled[r];
     c.nocoll = nocoll[r];
     if (!c.material_strength) {
-      c.breaking = std::isfinite(force[r]);
+      c.breaking = std::isfinite(force[r]) || std::isfinite(c.torque);
       c.force = force[r];
     }
     for (int k = 0; k < 6; ++k) {
       auto f = limits[k] + 4 * r;
-      check(std::abs(f[0]) <= coordinate_limit && std::abs(f[1]) <= coordinate_limit && f[2] >= 0 &&
-                f[2] <= coordinate_limit && f[3] >= 0 && f[3] <= coordinate_limit,
-            "invalid constraint limits or spring");
+      if (!(std::abs(f[0]) <= coordinate_limit && std::abs(f[1]) <= coordinate_limit && f[2] >= 0 &&
+            f[2] <= coordinate_limit && f[3] >= 0 && f[3] <= coordinate_limit))
+        throw Error("rigid.invalid", std::to_string(id[r]) + ": invalid constraint limits or spring",
+                    "Keep limits between -1e9 and 1e9 and stiffness and damping between 0 and 1e9.",
+                    "rigid.limit" + std::to_string(k), std::to_string(id[r]));
       c.axes[k] = {f[0], f[1], f[2], f[3]};
     }
     for (int k = 0; k < 2; ++k) {
@@ -443,7 +573,16 @@ void Rigid::sources(const Intent &in, Settings &s) {
   std::unordered_map<Id, const Object *> objects;
   for (auto &o : in.objects)
     objects.emplace(o.id, &o);
+  size_t fires = 0;
+  size_t grid_index = 0;
   for (auto &rec : in.records) {
+    if (rec.kind=="liquid") continue;
+    if (rec.kind == "fire") {
+      auto key = "fire." + std::to_string(fires++);
+      auto grid = std::find_if(in.grids.begin(), in.grids.end(), [&](auto &g) { return g.name == key; });
+      check(grid != in.grids.end() && grid->h == rec.parameters.at("voxel"), "fire grid");
+      continue;
+    }
     std::string material = rec.material;
     if (material.size() > 5 && material.substr(material.size() - 5) == "_dust")
       material.resize(material.size() - 5);
@@ -462,15 +601,21 @@ void Rigid::sources(const Intent &in, Settings &s) {
       sources = &d;
     } else {
       check(rec.kind == "smoke", "intent kind");
-      auto &d = s.dust.emplace_back();
-      d.amount = amount;
-      d.voxel = rec.parameters.at("voxel");
-      d.turbulence = rec.parameters.at("turbulence");
-      d.material = material;
-      check(effects::smoke_amount(amount) && effects::smoke_voxel(d.voxel) &&
-                effects::smoke_turbulence(d.turbulence) && effects::smoke_material(material) >= 0,
-            "smoke");
-      sources = &d;
+      auto name = "dust." + std::to_string(grid_index++);
+      auto grid = std::find_if(in.grids.begin(), in.grids.end(), [&](auto &g) { return g.name == name; });
+      if (grid != in.grids.end() && grid->fields.size() == 1)
+        throw Error("smoke.legacy", "This export contains a density-only dust grid.",
+                    "Re-export the scene with Physika 0.3 and rebake.", name);
+      check(grid != in.grids.end() && grid->h == rec.parameters.at("voxel") &&
+                grid->fields.size() == 2 && grid->fields[0].kind == FieldClass::fog &&
+                grid->fields[0].column.name == "density" &&
+                grid->fields[0].column.roles == BOTH, "smoke grid");
+      auto &v = grid->fields[1];
+      check(grid->fields[0].background == Vec3{} && v.background == Vec3{},
+            "smoke background");
+      check(v.kind == FieldClass::vector && v.column.name == "vel" && v.column.roles == BOTH,
+            "smoke velocity");
+      continue;
     }
     auto name = rec.kind + ":" + rec.name;
     auto digest = hash({name.data(), name.size()});
@@ -494,21 +639,14 @@ void Rigid::sources(const Intent &in, Settings &s) {
     }
     check(!sources->ids.empty(), "empty effect targets");
   }
-  check(s.dust.size() == in.grids.size(), "smoke grid count");
-  for (size_t i = 0; i < s.dust.size(); ++i) {
-    auto name = "dust." + std::to_string(i);
-    auto grid = std::find_if(in.grids.begin(), in.grids.end(), [&](auto &g) { return g.name == name; });
-    check(grid != in.grids.end() && grid->h == s.dust[i].voxel && grid->fields.size() == 1 &&
-              grid->fields[0].kind == FieldClass::fog && grid->fields[0].column.name == "density" &&
-              grid->fields[0].column.roles == PUBLISHED,
-          "smoke grid");
-  }
+  check(grid_index + fires == in.grids.size(), "smoke grid count");
 }
 
 void Rigid::structural(Context &ctx, RigidSetup &scene) {
   auto &in = ctx.intent;
   auto &s = scene.settings;
   s.seed = in.seed;
+  s.contact = in.contact;
   s.f1 = int(in.clock.last());
   s.iterations = in.iterations;
   s.substeps = in.substeps;
@@ -521,7 +659,7 @@ void Rigid::structural(Context &ctx, RigidSetup &scene) {
     k += int(span.ticks);
   }
   for (auto &tr : in.tracks) {
-    if (tr.table == "rigid.pose" || tr.table == "rigid.deform")
+    if (streamed(tr.table) && tr.table != "rigid.field")
       continue;
     auto t = vsim::sample(tr, in.schemas.at(tr.table), ctx.read, ctx.remaining);
     validate_sample(t);
@@ -559,7 +697,7 @@ void Rigid::structural(Context &ctx, RigidSetup &scene) {
           m = {t.get<float>("mass")[r], t.get<float>("rigid.friction")[r],
                t.get<float>("rigid.restitution")[r], t.get<float>("rigid.linear_damping")[r],
                t.get<float>("rigid.angular_damping")[r]};
-          check(m.mass >= 1e-12f && m.mass <= coordinate_limit && m.friction >= 0 && m.restitution >= 0 &&
+          check(m.mass >= 1e-12f && m.mass <= coordinate_limit && m.friction >= 0 && std::isfinite(m.friction) && m.restitution >= 0 &&
                     m.restitution <= 1 && m.linear >= 0 && m.linear <= 1 && m.angular >= 0 && m.angular <= 1,
                 "material sample");
         }
@@ -652,67 +790,11 @@ Hash hash_at(const Table &t, const char *name, uint32_t r) {
   return h;
 }
 void Rigid::fields(const Table &t, const Assets &assets, Changes &changes) {
-  static const std::array<const char *, 13> types{"NONE",     "FORCE",   "WIND",      "VORTEX",     "MAGNET",
-                                                  "HARMONIC", "CHARGE",  "LENNARDJ",  "TURBULENCE", "DRAG",
-                                                  "GUIDE",    "TEXTURE", "FLUID_FLOW"};
-  static const std::array<const char *, 11> shapes{
-      "POINT",          "LINE",    "PLANE", "POINTS", "PARTICLE_POINT", "PARTICLE_LINE",
-      "PARTICLE_PLANE", "SURFACE", "CURVE", "EDGES",  "CURVE_EDGES"};
-  static const std::array<const char *, 3> falloffs{"SPHERE", "TUBE", "CONE"};
   for (uint32_t r = 0; r < t.count(); ++r) {
-    auto index = t.get<uint32_t>("index")[r];
-    auto &f = changes.fields[index];
     auto owner = t.get<Id>("owner")[r];
+    auto &f = changes.fields[t.get<uint32_t>("index")[r]];
+    f = decode_field(t, assets, r);
     f.owner = owner ? pieces.index(owner) : absent;
-    check(t.get<uint32_t>("type")[r] < types.size() && t.get<uint32_t>("shape")[r] < shapes.size() &&
-              t.get<uint32_t>("falloff")[r] < falloffs.size(),
-          "field type");
-    f.type = types.at(t.get<uint32_t>("type")[r]);
-    f.shape = shapes.at(t.get<uint32_t>("shape")[r]);
-    f.falloff = falloffs.at(t.get<uint32_t>("falloff")[r]);
-    f.side = t.get<int32_t>("side")[r];
-    f.inverse_square = t.get<uint8_t>("inverse_square")[r];
-    f.global = t.get<uint8_t>("global")[r];
-    f.project = t.get<uint8_t>("project")[r];
-    f.seed = t.get<uint32_t>("seed")[r];
-    auto value = [&](auto name) { return t.get<float>(name)[r]; };
-    f.fps = value("fps");
-    f.weight = value("weight");
-    f.strength = value("strength");
-    f.damping = value("damping");
-    f.flow = value("flow");
-    f.size = value("size");
-    f.noise = value("noise");
-    copy3(f.origin, t.get<float>("origin", 3) + 3 * r);
-    copy3(f.axis, t.get<float>("axis", 3) + 3 * r);
-    auto range = [&](auto name) {
-      auto v = t.get<float>(name, 3) + 3 * r;
-      return Field::Range{v[0], v[1], v[2]};
-    };
-    f.distance = range("distance");
-    f.radial = range("radial");
-    auto h = hash_at(t, "payload", r);
-    check(f.side >= -1 && f.side <= 1 && f.global <= 1 && f.inverse_square <= 1 &&
-              t.get<uint8_t>("project")[r] <= 1 && (f.type != "TURBULENCE" || h != Hash{}),
-          "invalid field shape or payload");
-    if (h != Hash{}) {
-      auto bytes = assets.at(h);
-      auto p = static_cast<const std::byte *>(bytes.data);
-      if (f.type == "TURBULENCE") {
-        check(bytes.size >= 256, "permutation");
-        std::memcpy(f.permutation.data(), p, 256);
-        p += 256;
-        bytes.size -= 256;
-      }
-      check(!bytes.size || (f.stride() && bytes.size % (12 * f.stride()) == 0), "field geometry");
-      f.geometry = {p, bytes.size / 12};
-      for (size_t i = 0; i < f.geometry.size(); ++i)
-        for (float x : f.geometry[i])
-          check(std::isfinite(x), "field vertex");
-    }
-    if (!f.contributes())
-      f.type = "NONE";
-    check(f.type == "NONE" || f.fps >= 1, "field rate");
   }
 }
 
@@ -721,6 +803,22 @@ Changes Rigid::inputs(Context &ctx) {
   for (auto &[name, t] : ctx.inputs)
     validate_sample(t);
   auto &assets = ctx.intent.assets;
+  if (auto it = ctx.inputs.find("rigid.load"); it != ctx.inputs.end()) {
+    const auto &t = it->second;
+    auto ids = t.get<Id>("id");
+    for (uint32_t row = 0; row < t.count(); ++row) {
+      auto i = pieces.index(ids[row]);
+      auto &load = changes.loads[i];
+      auto read = [&](auto &v, const char *name) {
+        std::copy_n(t.get<float>(name,3) + 3ull*row, 3, v.begin());
+        for (auto x : v) check(std::abs(x) <= coordinate_limit, name);
+      };
+      read(load.force, "force");
+      read(load.torque, "torque");
+      read(load.end_force, "end_force");
+      read(load.end_torque, "end_torque");
+    }
+  }
   if (auto it = ctx.inputs.find("rigid.deform"); it != ctx.inputs.end()) {
     auto &t = it->second;
     for (uint32_t r = 0; r < t.count(); ++r) {
@@ -770,30 +868,6 @@ void Rigid::motion(Table &t, uint32_t offset, float frac, int tick) {
   }
 }
 
-void density(Grid &grid, const dust::Tiles &tiles) {
-  std::vector<const dust::Tiles::value_type *> ordered;
-  ordered.reserve(tiles.size());
-  for (auto &tile : tiles)
-    ordered.push_back(&tile);
-  std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) {
-    auto &x = a->first, &y = b->first;
-    return std::tie(x[2], x[1], x[0]) < std::tie(y[2], y[1], y[0]);
-  });
-  auto n = count(ordered.size());
-  grid.resize(n);
-  auto key = grid.keys.get<int32_t>("keys", 3);
-  auto out = grid.values.get<float>("density");
-  for (auto tile : ordered) {
-    key = std::copy_n(tile->first.data(), 3, key);
-    for (int z = 0; z < 8; ++z)
-      for (int y = 0; y < 8; ++y)
-        for (int x = 0; x < 8; ++x)
-          out[cell(x, y, z)] = tile->second[64 * x + 8 * y + z];
-    out += 512;
-  }
-  grid.rebuild();
-}
-
 void Rigid::publish_shards(Context &ctx) {
   auto &g = ctx.next;
   auto births = solver->births();
@@ -826,7 +900,7 @@ void Rigid::publish_shards(Context &ctx) {
     auto id = make_id(stream_id,seq++);
     g.births.push_back({id,1,Cause::fracture,parent,ctx.ledger.lookup(root).root,g.tick.k});
     shards.push_back({id,b.root});
-    sources_by_shard.emplace(id, b.root);
+    shard_rows.emplace(id, shards.size()-1);
     t.get<Id>("id")[i] = id;
     t.get<Id>("parent")[i] = parent;
     t.get<float>("mass")[i] = b.mass;
@@ -838,12 +912,37 @@ void Rigid::publish_shards(Context &ctx) {
     vi += s.xyz.size()/3;
     fi += s.source.size();
   }
+  // Include the final departing sample and first child sample at the same
+  // substep boundary. The playback table still contains only live endpoints.
+  if (g.tables.count("impact.motion")) {
+    size_t samples=root_samples.size();
+    for (auto &path:paths) samples+=path.poses.size();
+    auto &motion=table("impact.motion",samples);
+    size_t row=0;
+    auto v = motion.has("v") ? motion.get<float>("v",3) : nullptr;
+    auto w = motion.has("w") ? motion.get<float>("w",3) : nullptr;
+    auto write=[&](Id id,float frac,const auto &xf,const debris::ColliderMotion &velocity) {
+      if (v) std::copy_n(velocity.v.data(),3,v+3*row);
+      if (w) std::copy_n(velocity.w.data(),3,w+3*row);
+      motion.get<Id>("id")[row]=id;
+      motion.get<float>("frac")[row]=frac;
+      std::copy_n(xf.data(),3,motion.get<float>("P",3)+3*row);
+      std::copy_n(xf.data()+3,4,motion.get<float>("orient",4)+4*row++);
+    };
+    for (auto &s:root_samples) write(s.id,s.frac,s.pose,s.velocity);
+    for (size_t i=0;i<paths.size();++i)
+      for (size_t j=0;j<paths[i].poses.size();++j) {
+        auto &s=paths[i].poses[j];
+        write(shard_id(s.body),float(i)/solver->settings().substeps,s.transform,paths[i].velocities[j]);
+      }
+  }
   for (size_t i = 0; i < poses.size(); ++i) {
     auto &sample = poses[i];
     p.get<Id>("id")[i] = shard_id(sample.body);
     std::copy_n(sample.transform.data(),3,p.get<float>("P",3)+3*i);
     std::copy_n(sample.transform.data()+3,4,p.get<float>("orient",4)+4*i);
   }
+  shard_velocities(p);
 }
 
 void Rigid::publish(Context &ctx) {
@@ -891,11 +990,14 @@ void Rigid::publish(Context &ctx) {
     if (!solver->stats().fast_kinematic.ids.empty())
       g.warnings.emplace_back("A fast Animated body can miss collisions between substeps");
   }
-  auto events = solver->take_dust();
-  // Extra reporting events never participate in emission order or consume random draws.
-  for (auto &e : solver->reports()) {
-    e.emit = false;
-    events.push_back(std::move(e));
+  // Keep ordinary impacts in their original buffer. Report-only rows
+  // never participate in emission order or consume random draws.
+  auto &events = solver->reports();
+  for (auto &e : events) e.emit = dust::Emission::none;
+  {
+    auto emissions = solver->take_dust();
+    if (events.empty()) events = std::move(emissions);
+    else for (auto &e : emissions) events.push_back(std::move(e));
   }
   dust::prepare(events, [&](const dust::Event &e) {
     return std::make_tuple(e.link == size_t(-1) ? UINT64_MAX : links.ids.at(e.link),
@@ -905,16 +1007,23 @@ void Rigid::publish(Context &ctx) {
   size_t n = 0;
   for (auto &e : events)
     n += e.rim.size();
+  // These two tables are replaced in full. Growing a recycled generation
+  // must not copy its old rows into the new allocation.
+  t.resize(0);
+  sites.resize(0);
   ctx.grow(t, count(events.size()));
   t.resize(count(events.size()));
   ctx.grow(sites, count(n));
   sites.resize(count(n));
+  auto site_v = sites.has("v") ? sites.get<float>("v",3) : nullptr;
   auto site_p = sites.get<float>("P", 3), area = sites.get<float>("area");
   auto kind = t.get<uint32_t>("kind"), start = t.get<uint32_t>("site_first"),
        size = t.get<uint32_t>("site_count");
   auto tick = t.get<int64_t>("tick");
   auto a = t.get<Id>("a"), b = t.get<Id>("b"), which = t.get<Id>("link");
   auto pos = t.get<float>("P", 3), normal = t.get<float>("N", 3), v = t.get<float>("v", 3);
+  auto linear = t.has("linear_impulse") ? t.get<float>("linear_impulse",3) : nullptr;
+  auto angular = t.has("angular_impulse") ? t.get<float>("angular_impulse",3) : nullptr;
   auto impulse = t.get<float>("impulse"), frac = t.get<float>("frac");
   auto speed = t.get<float>("rigid.speed"), yield = t.get<float>("rigid.yield"),
        closing = t.get<float>("rigid.closing");
@@ -925,20 +1034,23 @@ void Rigid::publish(Context &ctx) {
   for (size_t i = 0; i < events.size(); ++i) {
     auto &e = events[i];
     bool fracture = e.link != size_t(-1);
-    if (fracture)
+    if (fracture && !e.opening)
       broken[links.rows.at(e.link)] = k;
     which[i] = fracture ? links.ids.at(e.link) : 0;
-    kind[i] = uint32_t(fracture || e.closing < 0 ? Event::fracture_break : Event::impact);
+    kind[i] = uint32_t(e.opening ? Event::emission : fracture || e.closing < 0 ? Event::fracture_break :
+                       e.emit != dust::Emission::none ? Event::emission : Event::impact);
     a[i] = endpoint(e.a);
     b[i] = endpoint(e.b);
     tick[i] = k;
     frac[i] = e.birth;
     impulse[i] = e.impulse;
+    if (linear) std::copy_n(e.linear.data(),3,linear + 3*i);
+    if (angular) std::copy_n(e.angular.data(),3,angular + 3*i);
     speed[i] = e.speed;
     yield[i] = e.yield;
     closing[i] = e.closing;
     mat[i] = e.material;
-    emit[i] = e.emit;
+    emit[i] = static_cast<uint8_t>(e.emit);
     std::copy_n(e.velocity.data(), 3, velocity + 3*i);
     std::copy_n(e.position.data(), 3, pos + 3 * i);
     std::copy_n(e.normal.data(), 3, normal + 3 * i);
@@ -947,13 +1059,21 @@ void Rigid::publish(Context &ctx) {
     size[i] = count(e.rim.size());
     for (auto &point : e.rim) {
       std::copy_n(point.data(), 3, site_p + 3 * cursor);
-      area[cursor++] = 0;
+      if (site_v) {
+        const auto &velocity = e.site_velocity.empty() ? e.velocity : e.site_velocity.at(cursor-start[i]);
+        std::copy_n(velocity.data(), 3, site_v + 3*cursor);
+      }
+      area[cursor++] = e.site_area;
     }
   }
+  // Keep this scratch charged through both output allocations above.
+  std::vector<dust::Event>().swap(events);
 }
 
 void Rigid::admit(const Intent &in) {
   bodies(in, setup);
+  for (auto &program : in.programs)
+    setup.programs.push_back(compile(program, [&](Id id) { return pieces.index(id); }));
   if (in.initial.count("impact.sources")) {
     auto &t = in.initial.at("impact.sources");
     auto &points = in.initial.at("impact.points");
@@ -964,6 +1084,7 @@ void Rigid::admit(const Intent &in) {
     for (uint32_t r = 0; r < t.count(); ++r) {
       auto &b = setup.bodies.at(pieces.index(t.get<Id>("id")[r]));
       check(!b.impact, "duplicate impact source");
+      impact_roots.push_back(pieces.index(t.get<Id>("id")[r]));
       auto &s = b.impact = std::make_shared<fracture::Solid>();
       s->minimum = t.get<float>("minimum")[r];
       s->stress = t.get<float>("stress")[r];
@@ -1001,6 +1122,11 @@ void Rigid::admit(const Intent &in) {
   sources(in, setup.settings);
 }
 void Rigid::init(Context &ctx) {
+  if (skip_gas) ctx.next.warnings.emplace_back("Skipped smoke, fire and dust because no usable GPU was found. A Metal or Vulkan GPU is required.");
+  setup.settings.event_consumers = ctx.info.event_consumers;
+  // External loads address individual pieces. Topology must not depend on
+  // which future samples are present when resuming a prefix.
+  setup.has_fields = !setup.programs.empty() || ctx.intent.schemas.count("rigid.load") != 0;
   structural(ctx, setup);
   poses(ctx, &setup);
   auto initial = inputs(ctx);
@@ -1037,22 +1163,101 @@ StepResult Rigid::step(Context &ctx, const Tick &tick) {
     return out;
   };
   solver->begin_frame(k - 1);
+  std::copy_n(solver->settings().gravity,3,ctx.next.gravity.begin());
+  // Use scene-relative clock endpoints with one rounding per boundary.
+  // Accumulating rounded dt can move ignition across a substep boundary.
+  auto& origin=ctx.intent.clock.start();
+  bool fronts=!pending.empty() || std::any_of(gas.begin(),gas.end(),
+      [](const auto& g) { return !g->outlets.empty(); });
+  double elapsed=fronts ? tick.boundary(origin,0,1) : 0;
+  double until=fronts ? tick.boundary(origin,1,1) : 0;
+  // Gas and blast arrivals are carried over from the committed interval.
+  if (solver->settings().dt && !gas.empty()) {
+    apply_pressure(gas,ctx.previous->serial&1,pending);
+    if (waves.empty()) decltype(pending){}.swap(pending);
+    else pending.clear();
+  }
   decltype(paths){}.swap(paths);
   path_bytes = 0;
   int steps = solver->settings().substeps;
   ctx.subdivisions = steps;
+  std::copy_n(solver->settings().gravity, 3, ctx.gravity.begin());
   auto &knots = ctx.next.tables.at("knots");
   // Record the full trajectory when a volume consumes the moving solids.
-  auto n = ctx.intent.records.empty() || !solver->settings().dt ? 0 : count(sorted.size() * (steps - 1));
+  auto n = (ctx.intent.records.empty() && !ctx.info.pose_h) || !solver->settings().dt ? 0 : count(sorted.size() * (steps - 1));
   ctx.grow(knots, n);
   knots.resize(n);
-  if (ctx.next.tables.count("impact.births") && !ctx.intent.records.empty())
+  root_samples.clear();
+  std::vector<size_t> live;
+  if (ctx.next.tables.count("impact.births") && (!ctx.intent.records.empty() || ctx.info.pose_h)) {
+    path_bytes=uint64_t(steps+1)*impact_roots.size()*sizeof(Sample);
     sample_shards(ctx.remaining + ctx.charged);
-  if (!ctx.intent.records.empty())
+    root_samples.reserve(size_t(steps+1)*impact_roots.size());
+    for (auto i:impact_roots) {
+      auto m=solver->motion(i,-1);
+      if (m.alive) {
+        live.push_back(i);
+        root_samples.push_back({pieces.ids[i],0,m.pose,{m.v,m.w}});
+      }
+    }
+  }
+  if (!ctx.intent.records.empty() || ctx.info.pose_h)
     ctx.next.knot_h = 0;
+  float start = ctx.intent.programs.empty() ? 0 : ctx.intent.clock.at(k-1).time.seconds();
   for (int j = 0; j < steps; ++j) {
-    solver->step(k - 1, j, host);
+    for (auto& g:gas) {
+      if (g->outlets.empty() || g->start<elapsed || g->start>=until) continue;
+      auto boundary=[&](int i) { return tick.boundary(origin,i,steps); };
+      if (g->start<boundary(j) || g->start>=boundary(j+1)) continue;
+      for (auto id:g->outlets) {
+        auto index=pieces.find(id);
+        if (index==absent) continue; // Retired descendants remain in the object registry.
+        auto outlet=solver->motion(index,-1);
+        if (!outlet.alive) continue;
+        auto& p=outlet.pose;
+        waves.push_back({index,{p[0],p[1],p[2]},g->strength,g->speed,g->start,{}});
+      }
+    }
+    if (!waves.empty()) ctx.account(retained()+solver->blast_count()*sizeof(rigid::Solver::Pose));
+    auto prior=waves.empty() ? std::vector<rigid::Solver::Pose>{} : solver->blast_poses();
+    solver->step(k - 1, j, host, start);
+    if (!waves.empty()) {
+      // Index loads by the same stable piece slots used for the poses.
+      // Charge both vectors before growth, including newly born shards.
+      auto count=solver->blast_count();
+      auto accumulate=[&](size_t piece,float,Vec3 impulse,Vec3 moment) {
+        if (pending.size()<count) {
+          pending.reserve(count);
+          pending.resize(count);
+        }
+        auto& sum=pending[piece];
+        for (int a=0;a<3;++a) {
+          sum.linear[a]+=impulse[a];
+          sum.angular[a]+=moment[a];
+        }
+      };
+      waves.erase(std::remove_if(waves.begin(),waves.end(),[&](auto& wave) {
+        auto left=tick.boundary(origin,j,steps),right=tick.boundary(origin,j+1,steps);
+        if (wave.start>left) {
+          auto end=solver->motion(wave.outlet,-1);
+          float f=float((wave.start-left)/(right-left));
+          if (end.alive) for (int axis=0;axis<3;++axis)
+            wave.origin[axis]+=f*(end.pose[axis]-wave.origin[axis]);
+        }
+        ctx.account(retained());
+        auto growth=count>pending.capacity() ? count*sizeof(Impulse) : 0;
+        return !solver->blast(wave,prior,left,right,accumulate,rigid::Solver::blast_samples,ctx.remaining,growth);
+      }),waves.end());
+      decltype(prior){}.swap(prior);
+    }
+    // Bound accumulated onsets even on long ticks with high pair turnover.
+    ctx.account(retained());
     if (!paths.empty()) sample_shards(ctx.remaining + ctx.charged);
+    live.erase(std::remove_if(live.begin(),live.end(),[&](size_t i) {
+      auto m=solver->motion(i,-1);
+      root_samples.push_back({pieces.ids[i],float(j+1)/steps,m.pose,{m.v,m.w}});
+      return !m.alive;
+    }),live.end());
     if (n && j + 1 < steps)
       motion(knots, j, float(j + 1) / steps);
   }
@@ -1069,6 +1274,8 @@ std::string Rigid::diagnostics() const {
       << ",\"constraints\":" << s.constraints << ",\"broken\":" << s.broken
       << ",\"steps_per_frame\":" << solver->settings().substeps << ",\"slop\":" << s.slop
       << ",\"surface_recoveries\":" << s.recoveries << ",\"chips\":" << chips;
+  if (skip_gas)
+    out << R"(,"gas_skipped":true)";
   auto list = [&](auto key, const auto &values) {
     out << ",\"" << key << "\":[";
     bool first = true;
@@ -1148,7 +1355,6 @@ void colliders(const Rigid &rigid, const Generation &g, int knot, physika::Frame
     std::copy_n(p + 3*row, 3, x.transform.data());
     std::copy_n(q + 4*row, 4, x.transform.data()+3);
     if (motion) {
-      copy3((*motion)[i].p, x.transform.data());
       copy3((*motion)[i].v, v + 3*row);
       copy3((*motion)[i].w, w + 3*row);
     }
@@ -1168,11 +1374,13 @@ void colliders(const Rigid &rigid, const Generation &g, int knot, physika::Frame
 
 struct DebrisModule final : Module {
   Rigid &rigid;
+  std::shared_ptr<std::vector<debris::Trail>> trails;
   std::unique_ptr<debris::Population> population;
   // Keep the completed solve across publication retries. Never advance twice.
   int64_t simulated = 0;
   std::vector<LineageSpan> births;
-  uint64_t retained() const override { return population ? population->allocated() : 0; }
+  uint64_t retained() const override { return (population ? population->allocated() : 0) +
+        (trails ? trails->capacity()*sizeof(debris::Trail) : 0); }
   explicit DebrisModule(Rigid &r) : rigid(r) {}
   Declaration declare(const Intent &in, const WorldInfo &) const override {
     Declaration d;
@@ -1214,10 +1422,11 @@ struct DebrisModule final : Module {
     auto &g = ctx.next;
     auto &s = rigid.solver->settings();
     int k = int(tick.k);
+    if (trails) trails->clear();
     auto events = emissions(rigid, g);
     std::vector<std::vector<dust::Event>> groups(s.substeps);
     for (auto &e : events) {
-      int step = int(std::round(e.birth*s.substeps)) - (e.closing < 0);
+      int step = dust::emission_step(e.birth, e.closing < 0, s.substeps);
       groups.at(step).push_back(std::move(e));
     }
     std::map<Stream, uint64_t> next;
@@ -1248,9 +1457,19 @@ struct DebrisModule final : Module {
             started = true;
           }
           colliders(rigid, g, j+1 == s.substeps ? -1 : j, poses, &motion);
-          population->advance(j, poses, motion);
+          if (trails) {
+            size_t need=trails->size()+population->size();
+            if (need>trails->capacity()) {
+              auto capacity=std::max(need,2*trails->capacity());
+              if (retained()+capacity*sizeof(debris::Trail)>limit)
+                throw Error("world.memory","Debris paths exceed host budget","Reduce debris or increase host budget");
+              trails->reserve(capacity);
+            }
+          }
+          population->advance(j, poses, motion, trails.get());
         }
-        population->emit(groups[j], k-1, birth, limit);
+        auto pathBytes=trails ? trails->capacity()*sizeof(debris::Trail) : 0;
+        population->emit(groups[j], k-1, birth, limit-pathBytes);
       }
     }
   }
@@ -1258,92 +1477,47 @@ struct DebrisModule final : Module {
     if (population) population->checkpoint(io);
   }
 };
-struct DustModule final : Module {
-  Rigid &rigid;
-  std::vector<dust::Cloud> clouds;
-  std::vector<dust::Tiles> pending;
-  uint64_t retained() const override {
-    uint64_t bytes = 0;
-    for (auto &cloud : clouds) bytes += cloud.allocated();
-    return bytes;
-  }
-  explicit DustModule(Rigid &source) : rigid(source) {}
-  Declaration declare(const Intent &in, const WorldInfo &) const override {
-    Declaration d;
-    d.grids = in.grids;
-    d.resumable = true;
-    d.reads = emission_inputs();
-    return d;
-  }
-  void init(Context &ctx) override {
-    clouds.resize(ctx.intent.grids.size());
-    step(ctx, ctx.next.tick);
-  }
-  StepResult step(Context &ctx, const Tick &tick) override {
-    if (pending.empty()) simulate(ctx, tick);
-    StepResult result;
-    for (size_t i = 0; i < pending.size(); ++i) {
-      auto name = "dust." + std::to_string(i);
-      if (pending[i].size() > ctx.next.grids.at(name).schema.capacity) {
-        result.kind = StepResult::overflow;
-        result.need.rows[name] = count(pending[i].size());
-      }
-    }
-    // Tile maps coexist with the output allocation during a growth retry.
-    for (auto &tiles : pending)
-      result.need.host += tiles.size() * (sizeof(dust::Tiles::value_type) + 64);
-    if (result.need.host > ctx.remaining)
-      throw BudgetError("smoke.memory", result.need.host, "Insufficient space for dust tiles");
-    if (result.kind == StepResult::overflow) return result;
-    for (size_t i = 0; i < pending.size(); ++i)
-      density(ctx.next.grids.at("dust." + std::to_string(i)), pending[i]);
-    pending.clear();
-    return {};
-  }
-  void simulate(Context &ctx, const Tick &tick) {
-    auto &g = ctx.next;
-    auto &s = rigid.solver->settings();
-    auto &solids = rigid.solver->solids();
-    physika::Frame poses;
-    if (g.tables.at("knots").count())
-      for (int j = 0; j < s.substeps-1; ++j) {
-        colliders(rigid, g, j, poses);
-        solids.record(poses);
-      }
-    colliders(rigid, g, -1, poses);
-    solids.update(poses, {}, !tick.k);
-    auto events = emissions(rigid, g);
-    dust::Budget budget{};
-    budget.limit = std::min(budget.limit, ctx.remaining + retained());
-    for (auto &cloud : clouds)
-      budget.add(sizeof(dust::Cloud) + 65536 + cloud.allocated());
-    for (size_t i = 0; i < clouds.size(); ++i) {
-      auto &d = s.dust[i];
-      std::vector<dust::Event> selected;
-      for (auto &event : events)
-        if (d.matches(event.a, event.b))
-          selected.push_back(event);
-      budget.record = i;
-      dust::Tree tree(budget);
-      pending.push_back(clouds[i].frame(s, d, std::move(selected), solids, ctx.info.threads, tick.k, tree));
-    }
-  }
-  void checkpoint(Checkpoint &io, Context *restore) override {
-    for (auto &cloud : clouds) cloud.checkpoint(io);
-    if (restore) {
-      physika::Frame poses;
-      if (restore->next.tables.count("impact.births")) rigid.sample_shards(restore->remaining);
-      colliders(rigid, restore->next, -1, poses);
-      rigid.solver->solids().update(poses, {}, true);
-    }
-  }
-};
 } // namespace
-void add_modules(std::vector<std::unique_ptr<Module>> &modules, const Intent &in) {
+void add_modules(std::vector<std::unique_ptr<Module>> &modules, const Intent &in, bool skip_gas) {
   auto rigid = std::make_unique<Rigid>();
+  rigid->skip_gas = skip_gas;
   auto &source = *rigid;
   modules.push_back(std::move(rigid));
-  modules.push_back(std::make_unique<DebrisModule>(source));
-  if (!in.grids.empty()) modules.push_back(std::make_unique<DustModule>(source));
+  auto chips = std::make_unique<DebrisModule>(source);
+  auto& population = *chips;
+  modules.push_back(std::move(chips));
+  auto receiver = [&]() {
+    auto feedback = std::make_shared<smoke::Feedback>();
+    feedback->local_center=[&source](Id id) {
+      return source.solver->local_center(source.piece_index(id));
+    };
+
+    return feedback;
+  };
+  size_t liquid_index=0;
+  for (auto &r:in.records) if (r.kind=="liquid") {
+    source.liquids.push_back(receiver());
+    modules.push_back(liquid::create(r,"liquid."+std::to_string(liquid_index++),source.liquids.back()));
+  }
+  if (skip_gas) return;
+  auto add_gas = [&](const Record& r, std::string name) {
+    auto feedback = receiver();
+    source.gas.push_back(feedback);
+    if (r.kind=="smoke") {
+      if (!population.trails) population.trails=std::make_shared<std::vector<debris::Trail>>();
+      feedback->trails=population.trails;
+    }
+    modules.push_back(smoke::create(r,std::move(name),smoke::max_tiles,feedback));
+  };
+  size_t i = 0, fires = 0;
+  for (auto &r : in.records) {
+    if (r.kind == "fire") {
+      add_gas(r,"fire." + std::to_string(fires++));
+      continue;
+    }
+    if (r.kind != "smoke") continue;
+    auto name = "dust." + std::to_string(i++);
+    add_gas(r,name);
+  }
 }
 } // namespace physika::world

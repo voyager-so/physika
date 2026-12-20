@@ -11,6 +11,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/GroupFilter.h>
+#include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Core/FPException.h>
 #include <exception>
 #include <algorithm>
@@ -78,18 +79,12 @@ inline Quat to_quat(const Xform &x) { return Quat(x.q[0], x.q[1], x.q[2], x.q[3]
 struct ConstraintRec {
   std::string type;
   Ref<Constraint> c;
-  float break_force;
+  float break_force, break_torque;
   bool breakable, live, authored_fixed;
   uint64_t pair;  // key in the no-collision filter, or 0
   BodyID a, b;
-};
-
-struct ActiveField : Field {
-  struct Node { AABox bounds; size_t right = 0; };
-  std::vector<Node> tree;
-  std::vector<size_t> order;
-  explicit ActiveField(Field &&sample);
-  void nearest(Vec3 p, Vec3 v, Vec3 &delta, Vec3 &normal) const;
+  Vec3 axis_a = Vec3::sZero(), axis_b = Vec3::sZero();
+  bool solving = false;
 };
 
 struct Solver::State {
@@ -114,7 +109,7 @@ struct Solver::State {
   std::vector<BodyID> ids;
   Stats stats;
   AABox bounds;
-  TempAllocatorImplWithMallocFallback temp{scratch_bytes};
+  std::unique_ptr<TempAllocatorImpl> temp;
   JobSystemThreadPool jobs;
   template<class Evaluate>
   void parallel_ranges(const char *name, size_t size, size_t count, Evaluate evaluate) {
@@ -160,7 +155,6 @@ struct Solver::State {
   Frame panel_frame() const;
   Ref<PairFilter> filter = new PairFilter();
   std::unordered_map<std::string, RefConst<Shape>> shape_cache;
-  dust::Solids solids;
   // Keep density weighting separate from the inertia used for simulation.
   // Large solids can overflow float at Jolt's default density.
   struct MeshMass {
@@ -174,6 +168,17 @@ struct Solver::State {
     auto it = mesh_mass.find(shape);
     return it == mesh_mass.end() ? shape->GetMassProperties() : it->second.properties;
   }
+  static bool sheet(const Shape *shape) {
+    return shape->GetInnerRadius() <= cDefaultCollisionTolerance;
+  }
+  EMotionQuality quality(const Shape *shape) const {
+    // Sweep surfaces with no reliable interior even on active meshes.
+    // A solid concavity can have independent impacts on different
+    // leaves which must not arrest the entire body at the first hit.
+    if (shape->GetSubType() == EShapeSubType::Empty) return EMotionQuality::Discrete;
+    return !mesh_mass.count(shape) || sheet(shape)
+        ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
+  }
   AABox surfaces;
   struct StaticNode {
     AABox bounds;
@@ -185,6 +190,7 @@ struct Solver::State {
   std::vector<ConstraintRec> cons;
   struct Break { size_t link; int64_t tick; };
   std::vector<Break> breaks;
+  std::vector<size_t> closed_welds;
   struct Anchor { Vec3 center; Quat rotation; };
   std::vector<Anchor> releases;
   size_t next_release = 0;
@@ -192,12 +198,14 @@ struct Solver::State {
   void update_locks(size_t i);
   std::map<int, Changes> changes;
   std::map<int, std::map<size_t, ConstraintRec>> replacements;
-  std::map<size_t, ActiveField> fields;
+  std::map<size_t, Field> fields;
   void refresh(BodyID id) {
     auto &bi = sys.GetBodyInterfaceNoLock();
     bi.InvalidateContactCache(id);
     if (bi.GetMotionType(id) == EMotionType::Dynamic) bi.ActivateBody(id);
   }
+  std::vector<world::Program> programs;
+  void apply_programs(float time, float dt);
   void apply_fields(int frame, const HostSampler &sample_host);
   struct Resize { size_t index; Vec3 start, end; };
   std::vector<Resize> resizing;
@@ -207,11 +215,22 @@ struct Solver::State {
   void resize_step(float fraction);
   void apply_changes(int frame);
   ConstraintRec make_constraint(LinkSetup c, size_t a, size_t b, float dt);
-  struct Sweep { Body *body; RVec3 from; const Shape *shape; Vec3 offset; Quat rotation; };
-  std::vector<Sweep> sweeps;
+  struct Sweep {
+    Body *body;
+    RVec3 from;
+    const Shape *shape;
+    Vec3 offset;
+    Quat rotation;
+    SubShapeID sub;
+    RayCastResult hit;
+  };
+  struct SweepBatch {
+    std::vector<Sweep> sweeps;
+    std::vector<uint> query_hits, candidates;
+  };
+  std::vector<SweepBatch> batches;
   struct Motion { Body *body; Vec3 from; Quat rotation; };
   std::vector<Motion> motions;
-  std::vector<uint> query_hits, candidates;
   std::vector<size_t> recorded, kin;
 
   State(RigidSetup scene, int threads);

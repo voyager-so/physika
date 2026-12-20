@@ -19,3 +19,14 @@ static_assert(tile_origin(INT32_MIN) == INT32_MIN && tile_origin(INT32_MAX) == I
 static_assert(std::is_same_v<decltype(std::declval<const Table &>().get<float>("P", 3)), const float *>);
 static_assert(std::is_same_v<decltype(std::declval<Table &>().get<uint64_t>("id")), uint64_t *>);
 } // namespace physika::core
+
+namespace physika::world {
+static_assert(core::negative_face(2, 511) + 1 == core::high_face(0, 0, 0));
+static_assert(core::high_face(2, 7, 7) + 1 == core::face_slots);
+static_assert(std::is_same_v<gpu::Page, vs_page>);
+static_assert(std::is_constructible_v<gpu::Command, gpu::Dispatch>);
+static_assert(std::is_constructible_v<gpu::Command, gpu::Copy>);
+static_assert(std::is_constructible_v<gpu::Command, gpu::Barrier>);
+static_assert(std::is_same_v<decltype(Context::gpu), DeviceContext *>);
+static_assert(std::is_same_v<decltype(Demand::arrays), gpu::Plan>);
+} // namespace physika::world

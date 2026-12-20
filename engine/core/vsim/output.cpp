@@ -10,6 +10,8 @@ struct Writer : Output {
   const Write &sink;
   string pack;
   uint64_t offset = 0;
+  std::vector<size_t> sorted;
+  Blocks column_refs;
   Writer(const Catalog &c, const Write &w, int64_t k)
       : committed(c), sink(w), pack(pack_name(k)) {}
 
@@ -42,10 +44,10 @@ struct Writer : Output {
     }
   }
   Node blocks(const string &name, ByteView data, Signature &sig) {
-    Blocks refs;
+    column_refs.clear();
     auto a = arr();
-    append_blocks(a, refs, data);
-    sig.column(name, refs);
+    append_blocks(a, column_refs, data);
+    sig.column(name, column_refs);
     return a;
   }
   Node bounds(const Table &table, const Grid *grid) {
@@ -102,15 +104,19 @@ struct Writer : Output {
           blocks("keys", {g->keys.get<int32_t>("keys", 3), 12ull * n}, sig));
     }
     auto columns = put(row, g ? "fields" : "columns", obj());
-    std::map<string, ByteView> sorted;
-    size_t i = 0;
-    for (auto &c : t.schema().columns) {
-      if (c.roles & PUBLISHED)
-        sorted.emplace(c.name, ByteView{t.data(i), t.count() * c.stride()});
-      ++i;
+    // The signature and JSON both use lexical order. Sort indices so
+    // publishing a table doesn't allocate a tree node per column.
+    const auto &schema = t.schema().columns;
+    sorted.clear();
+    for (size_t i = 0; i < schema.size(); ++i)
+      if (schema[i].roles & PUBLISHED) sorted.push_back(i);
+    std::sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
+      return schema[a].name < schema[b].name;
+    });
+    for (auto i : sorted) {
+      const auto &c = schema[i];
+      put(columns, c.name, blocks(c.name, {t.data(i), t.count() * c.stride()}, sig));
     }
-    for (auto &[name, data] : sorted)
-      put(columns, name, blocks(name, data, sig));
     put(row, "hash", sig.finish());
     return row;
   }

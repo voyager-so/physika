@@ -10,6 +10,11 @@ STREAMS = {"1": "rigid:world/links", "2": "rigid:world/objects", "3": "rigid:wor
 MASK = (1 << 48) - 1
 
 
+def debris_stream(name):
+    escaped = name.replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
+    return f"debris:{escaped}/debris"
+
+
 def streams(scene, records):
     # Removed emitters keep their stream so old takes cannot alias new births.
     names = json.loads(scene.get("physika_streams", "[]"))
@@ -22,8 +27,7 @@ def streams(scene, records):
         scene["physika_streams"] = json.dumps(names, separators=(",", ":"))
     result = STREAMS.copy()
     for i, name in enumerate(names, len(STREAMS) + 1):
-        escaped = name.replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
-        result[str(i)] = f"debris:{escaped}/debris"
+        result[str(i)] = debris_stream(name)
     return result
 
 
@@ -31,19 +35,19 @@ def row(identifier):
     return int(identifier) & MASK
 
 
-def allocate(scene, slots, bodies, joints):
+def allocate(scene, slots, bodies, joints, extra=()):
     import bpy
     from .records import PARENT, Sources
-    return registry(scene, slots, bodies, joints, lambda n: Sources(scene, n), lambda o: o.get(PARENT), bpy.types.Object)
+    return registry(scene, slots, bodies, joints, lambda n: Sources(scene, n), lambda o: o.get(PARENT), bpy.types.Object, extra)
 
 
-def registry(scene, slots, bodies, joints, sources, parent_of, object_type):
+def registry(scene, slots, bodies, joints, sources, parent_of, object_type, extra=()):
     objects = json.loads(scene.get(REGISTRY, "[]"))
     lookup = {item["key"]: item for item in objects}
     piece = (3 << 48) + sum(item["piece"] != "0" for item in objects)
     link = (1 << 48) + sum(item["link"] != "0" for item in objects)
     parents = []
-    entries = dict.fromkeys([*bodies, *joints, *slots])
+    entries = dict.fromkeys([*bodies, *joints, *slots, *extra])
     pending = list(entries)
     source = sources(len(pending))
     for obj in pending:

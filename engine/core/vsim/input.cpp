@@ -148,6 +148,38 @@ Table sample(const Track &t, const TableDecl &decl, const Read &read,
     read_blocks(refs, read, result.data(result.index(name)));
   return result;
 }
+void replay(string_view text, const Intent &in, Generation &g, const std::vector<TableDecl> &projection, const Read &read,
+            const std::function<void(Table &, uint32_t)> &grow) {
+  Json doc(text);
+  auto v=doc.root();
+  check(v["tick"].tick()==g.tick.k && v["time"].str()==g.tick.time.str(),"replay clock");
+  auto tables=v["tables"];
+  for (auto &decl:projection) {
+    auto &name=decl.name;
+    auto &t=g.tables.at(name);
+    auto row=tables[name.c_str()];
+    uint32_t n=row["count"].count();
+    Columns columns;
+    row["columns"].items([&](string key,Value refs) {
+      auto &out=columns[key];
+      refs.each([&](Value ref) {
+        auto b=reference(ref);
+        int64_t tick=0;
+        auto parsed=std::from_chars(b.pack.data(),b.pack.data()+b.pack.size(),tick);
+        check(b.pack=="scene" || (parsed.ec==std::errc() && tick>=0 && tick<=g.tick.k && b.pack==pack_name(tick)),
+              "replay block pack");
+        out.push_back(std::move(b));
+      });
+    });
+    dimensions(columns,t.schema(),n,true);
+    verify(row,n,columns);
+    grow(t,n);
+    t.resize(n);
+    for (auto &[key,refs]:columns) read_blocks(refs,read,t.data(t.index(key)));
+  }
+  g.births=lineage(v["lineage"],in.streams,g.tick.k);
+  if (!v["knot_h"].null()) g.knot_h=v["knot_h"].scalar();
+}
 Snapshot snapshot(const Intent &in, string_view text, const Read &read, uint64_t budget) {
   Json doc(text);
   auto v = doc.root();

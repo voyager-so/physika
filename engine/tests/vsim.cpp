@@ -22,6 +22,13 @@ template <class F> static void refuses(F f) {
 }
 
 int main(int argc, char **argv) {
+  auto fire = vsim::resolved_manifest(R"({"vsim":1,"physika":2,"engine":{"build":""},
+    "intent":[{"kind":"smoke"},{"kind":"fire"},{"kind":"fire","flows":[{}]}],
+    "grids":{"fire.0":{"clip":[[0,0,0],[1,1,1]],"fields":[{"name":"flame","unit":""}]},
+             "fire.1":{"clip":[[0,0,0],[1,1,1]],"fields":[{"name":"flame","unit":""}]}}})", "test");
+  auto front = fire.find("front");
+  require(front != std::string::npos && front < fire.find("fire.1") && front == fire.rfind("front"));
+  require(vsim::resolved_manifest(fire, "test") == fire);
   auto path =
       fs::temp_directory_path() /
       ("vsim-" +
@@ -51,6 +58,13 @@ int main(int argc, char **argv) {
   auto in = vsim::load(m, s, {}, UINT64_MAX, &cat);
   require(in.gravity[1] == -9.81f && in.seed == UINT64_MAX);
   require(cat.empty());
+  require(combine(in.contact.friction, 20, 2) == 10 && combine(in.contact.restitution, .25f, .5f) == .125f);
+  auto rules = m;
+  rules.insert(m.find("\"iterations\""), R"("friction_combine":"geometric_mean","restitution_combine":"max",)");
+  auto contact = vsim::load(rules, s, {}).contact;
+  require(combine(contact.friction, 16, 25) == 20 && combine(contact.restitution, .25f, .5f) == .5f);
+  rules.replace(rules.find("geometric_mean"), 14, "average");
+  refuses([&] { vsim::load(rules, s, {}); });
   Generation g{in.clock.at(0), 42};
   Table t(in.schemas.at("points"));
   t.reserve(90000);

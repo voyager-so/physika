@@ -17,6 +17,7 @@ struct Recorder final : StateRecorder {
 void Solver::checkpoint(core::Checkpoint &io, int tick, const Sample &sample) {
   auto &s = *state;
   io(s.breaks);
+  io(s.closed_welds);
   io(s.releases);
   io(s.impacts);
   auto shard_bytes = s.shard_bytes;
@@ -56,6 +57,11 @@ void Solver::checkpoint(core::Checkpoint &io, int tick, const Sample &sample) {
         c.live = false;
         s.filter->release(c.pair);
       }
+    }
+    for (auto link : s.closed_welds) {
+      const auto &c = s.cons.at(link);
+      io.require(c.c && !c.live && c.authored_fixed);
+      s.filter->acquire(c.pair);
     }
     s.glue->restore_splits(split);
     io.require(cut == s.impacts.size() && shard_bytes == s.shard_bytes);

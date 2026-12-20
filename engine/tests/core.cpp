@@ -93,6 +93,17 @@ void time_tests() {
   for (auto s : {"", "-0", "01", "+1", "0/2", "1/1", "2/4", "1/-2", "1/2/3", "1/0",
                  "170141183460469231731687303715884105728"})
     refuses([&]{ (void)Rational(s); });
+  Clock offset(Rational("1000000000"),{{11,Rational("1/10")}});
+  CHECK(offset.at(10).boundary(offset.start(),1,1)==1.f);
+  CHECK(offset.at(3).boundary(offset.start(),1,1)==.3);
+  Clock fractional(Rational("0"),{{3,Rational("1001/24000")}});
+  CHECK(fractional.at(3).boundary(fractional.start(),4,7)==.10725);
+  Clock shortTicks(Rational("0"),{{1,Rational("1")},{3,Rational("1/33554432")}});
+  CHECK(shortTicks.at(2).boundary(shortTicks.start(),1,1)>1);
+  CHECK(offset.at(7).boundary(offset.start(),1,1)>.7f);
+  Clock negative(Rational("-3"),{{5,Rational("1")}});
+  CHECK(negative.at(1).boundary(negative.start(),1,1)==1.f);
+  CHECK(negative.at(5).boundary(negative.start(),0,1)==4.f);
   Rational dt("1001/24000");
   Clock c(Rational("-1/2"), {{1,dt},{2,dt},{4,{}},{1,Rational("1")}});
   CHECK(c.last() == 8 && c.spans().size() == 3);

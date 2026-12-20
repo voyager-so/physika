@@ -6,7 +6,7 @@ A 20-storey concrete frame collapses under its own weight. Watch the glazing bre
 
 The highest deck fragment centre fell from 64.88 m to **6.68 m** by frame 139. Physika broke 15,156 bonds in 149.54 s with dust and debris. Blender took 138.60 s without those passes.
 
-The filmed bake used a global dust pass. This version emits dust from the concrete supports in five-storey sections to fit the current particle limits. Chip density is reduced to fit the debris cache. Dust coverage and timings will differ. On the same host on 15 December 2026, this version reached 6.73 m at frame 139 and broke 15,193 bonds in a single 99.41 s verification run.
+The filmed Physika bake used a global particle dust pass. This version emits concrete dust from the supports into one shared smoke volume at 0.65 m per voxel. The plumes mix across floors. Chip density is reduced to fit the debris cache. The full collapse took 13 min 20 s including cache writes in one NVIDIA L4 run with Blender 5.2.1. It broke 15,193 bonds and reached 6.73 m at frame 139. Use a GPU for this shot.
 
 Filmed on 15 December 2026, AMD EPYC 9B14, shared Linux x64 host, Blender 5.2.1.
 

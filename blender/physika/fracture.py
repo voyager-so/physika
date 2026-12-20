@@ -3,13 +3,13 @@
 import math
 
 import bpy
+import numpy as np
 from mathutils import Vector
 from mathutils.geometry import barycentric_transform
 
 from . import relief as surfaces
-from .schema import FRACTURE as MATERIALS, DEFAULT, CUT, SURFACE, Error, public
-
-BREAK_REFERENCE_HZ = 240
+from .schema import FRACTURE as MATERIALS, DEFAULT, CUT, Error, public
+from .export import step_seconds
 
 
 def geometry(source):
@@ -24,15 +24,6 @@ def geometry(source):
         raise ValueError("Apply negative scale and check face normals before fracturing")
     positions = [local @ v.co for v in mesh.vertices]
     return rotation, positions
-
-
-def cut(engine, source, style, count, seed):
-    mesh = source.data
-    rotation, positions = geometry(source)
-    from .cut import cells
-    pieces, bonds = cells(engine, style, count, seed, positions,
-                          [t.vertices[:] for t in mesh.loop_triangles], Vector)
-    return rotation, pieces, bonds, positions
 
 
 def surface(src, mesh, center, faces, positions):
@@ -69,6 +60,8 @@ class PHYSIKA_OT_fracture(bpy.types.Operator):
     material: bpy.props.EnumProperty(name="Material", items=[
         ('concrete', "Concrete", "Irregular three-dimensional cells"),
         ('wood', "Wood", "Long splinters along the longest local dimension"),
+        ('brick', "Brick", "Fired clay masonry"),
+        ('plaster', "Plaster", "Friable gypsum"),
         ('stone', "Stone", "Coarse mineral fractures"),
         ('glass', "Glass", "Through-thickness cracks concentrated at the pane centre")])
     count: bpy.props.IntProperty(name="Sites", **CUT["count"])
@@ -109,7 +102,7 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
     if (not isinstance(src, bpy.types.Object) or src.type != 'MESH' or not src.is_editable
             or context.view_layer.objects.get(src.name) != src):
         raise ValueError("Pass an editable mesh object in the active view layer, e.g. bpy.context.object")
-    from .cut import validate
+    from .cut import cells, surfaces as render_meshes, validate
     strength = validate(material, count, strength, seed, detail, relief)
     context.view_layer.update()
     scene = context.scene
@@ -159,8 +152,10 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
         src["physika_fracture_material"] = material
         src["physika_impact"] = dict(strength=strength, seed=seed, minimum=min_size)
         return dict(ok=True, mode=mode, pieces=1, bonds=0)
-    style = "CONCRETE" if material == "stone" else material.upper()
-    rotation, pieces, bonds, positions = cut(executable(), src, style, count, seed)
+    style = "CONCRETE" if material in ("stone", "brick", "plaster") else material.upper()
+    rotation, positions = geometry(src)
+    triangles = [t.vertices[:] for t in src.data.loop_triangles]
+    pieces, bonds, offset, points = cells(executable(), style, count, seed, positions, triangles)
 
     density, stress = MATERIALS[material]
     if src.rigid_body:
@@ -168,8 +163,15 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
     mass = bpy.types.RigidBodyObject.bl_rna.properties["mass"]
     # Match the body mass range in engine/world/rigid.cpp as well as RNA.
     low, high = max(mass.hard_min, 1e-12), min(mass.hard_max, 1e9)
-    for piece in pieces.values():
-        kg = piece[0] * density
+    masses = {i: piece[0] * density for i, piece in pieces.items()}
+    # Flute tips can weigh less than Blender's minimum. Preserve the
+    # total mass by funding their deficit from mass above that minimum.
+    deficit = math.fsum(low - m for m in masses.values() if m < low)
+    surplus = math.fsum(m - low for m in masses.values() if m > low)
+    if 0 < deficit <= surplus:
+        fraction = 1 - deficit / surplus
+        masses = {i: low + max(0., m - low) * fraction for i, m in masses.items()}
+    for kg in masses.values():
         if not low <= kg <= high:
             if src.rigid_body:
                 action = "Increase" if kg < low else "Reduce"
@@ -180,32 +182,22 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
                        "Increase count or shrink the mesh.")
             raise Error("fracture", "mass", f"{src.name}: Fragment mass {kg:g} kg outside "
                         f"{low:g} to {high:g} kg. {fix}", fix)
+    dt = step_seconds(scene)
     threshold = bpy.types.RigidBodyConstraint.bl_rna.properties["breaking_threshold"]
-    if any(not strength * stress * area / BREAK_REFERENCE_HZ <= threshold.hard_max for *_, area in bonds):
+    if any(not strength * stress * area * dt <= threshold.hard_max for _, _, area, _ in bonds):
         raise ValueError("Bond strength outside Blender's range. Lower the fracture strength")
-    if detail is None:
-        triangles = sum(len(p[3]) for p in pieces.values())
-        # First split gives three quads per triangle. Each further split gives
-        # four per quad. Keep one split even for large casts to sample each cut.
-        detail = max(1, min(5, 1 + int(math.log(6_000_000 / (6 * triangles), 4))))
-    group = None
-    neighbours = {}
-    if (detail and relief) or material == "glass":
-        if material == "glass":
-            neighbours = {i: [] for i in pieces}
-        surfaces.match(pieces, bonds, neighbours)
+    renders, neighbours, span = render_meshes(executable(), pieces, bonds, points, triangles,
+                                              material, detail, relief)
+    meshes = {}
+    if renders:
         degree = max(map(len, neighbours.values()), default=0)
-        # Match the cutter's solid bounds even if the source has loose vertices.
-        used = {loop.vertex_index for loop in src.data.loops}
-        bounds = [(min(a), max(a)) for a in zip(*(positions[i] for i in used))]
-        span = [hi - lo for lo, hi in bounds]
-        centre = [(lo + hi) * .5 for lo, hi in bounds]
-        size = (sum(p[0] for p in pieces.values()) / len(pieces)) ** (1 / 3)
         names = surfaces.attribute_names(src.data)
-        group = surfaces.group(material, SURFACE[material], centre, span, min(size, min(span)), detail if relief else 0,
-                               relief if detail else 0, names, degree, src)
+        group = surfaces.group(span, names, degree)
 
-    origin = src.matrix_world.translation.copy()
+    # Cancel the mesh offset against the object translation before rounding
+    # to Blender coordinates. Interpolate UVs in the same solid-local frame.
+    origin = Vector(np.asarray(src.matrix_world.translation) + np.asarray(rotation.to_matrix()) @ offset)
+    positions = [Vector(p) for p in points]
     src["physika_fracture_material"] = material
     source(src)
     objects = {}
@@ -215,10 +207,20 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
     scene.collection.children.link(collection)
     for index, (volume, center, vertices, faces) in pieces.items():
         mesh = bpy.data.meshes.new(src.name + " shard")
-        mesh.from_pydata([v-center for v in vertices], [], [face[1:] for face in faces])
-        surface(src, mesh, center, faces, positions)
-        if group:
-            surfaces.attributes(mesh, vertices, faces, names, degree)
+        mesh.from_pydata((vertices - center).tolist(), [], [face[1:] for face in faces])
+        surface(src, mesh, Vector(center), faces, positions)
+        if index in renders:
+            rest, xyz, triangles = renders.pop(index)
+            render = meshes[index] = bpy.data.meshes.new(src.name + " cut")
+            render.vertices.add(len(xyz))
+            render.vertices.foreach_set("co", (xyz - center).astype(np.float32).ravel())
+            render.loops.add(3 * len(triangles))
+            render.loops.foreach_set("vertex_index", triangles[:, 1:].ravel())
+            render.polygons.add(len(triangles))
+            render.polygons.foreach_set("loop_start", np.arange(len(triangles), dtype=np.int32) * 3)
+            render.update()
+            surface(src, render, Vector(center), triangles, positions)
+            surfaces.attributes(render, rest, triangles, names, degree)
         obj = template.copy() if template else bpy.data.objects.new(mesh.name, mesh)
         obj.data = mesh
         if template:
@@ -230,39 +232,39 @@ def fracture(obj=None, *, material=DEFAULT, count=CUT["count"]["default"], seed=
         if template is None:
             layer.objects.active = template = obj
             bpy.ops.rigidbody.object_add()
-            if group and not neighbours:
-                mod = obj.modifiers.new("Fracture surface", 'NODES')
-                mod.node_group = group
-                mod.show_viewport = False
-        obj.location = origin + rotation @ center
+        obj.location = origin + rotation @ Vector(center)
         obj.rotation_mode = 'QUATERNION'
         obj.rotation_quaternion = rotation
         rb = obj.rigid_body
         rb.collision_shape = 'CONVEX_HULL'
         rb.mesh_source = 'BASE'
         rb.use_margin = False
-        rb.mass = density * volume
+        rb.mass = masses[index]
         if src.rigid_body:
             for prop in ("friction", "restitution", "collision_collections", "linear_damping",
                          "angular_damping", "use_deactivation", "use_start_deactivated",
                          "deactivate_linear_velocity", "deactivate_angular_velocity"):
                 setattr(rb, prop, getattr(src.rigid_body, prop))
         objects[index] = obj
-    if neighbours:
-        surfaces.bind_neighbours(group, collection, neighbours, objects, pieces)
-    for a, b, area in bonds:
+    if meshes:
+        surfaces.bind(group, collection, neighbours, objects, pieces, meshes)
+    for a, b, area, anchor in bonds:
         obj = link.copy() if link else bpy.data.objects.new(src.name + " bond", None)
         collection.objects.link(obj)
         if link is None:
             layer.objects.active = link = obj
             bpy.ops.rigidbody.constraint_add()
         obj.empty_display_size = .01
-        obj.location = (objects[a].location + objects[b].location) / 2
+        obj.location = origin + rotation @ Vector(anchor)
         joint = obj.rigid_body_constraint
         joint.type = 'FIXED'
         joint.object1, joint.object2 = objects[a], objects[b]
         joint.disable_collisions = joint.use_breaking = True
-        joint.breaking_threshold = strength * stress * area / BREAK_REFERENCE_HZ
+        obj["physika_bond_area"] = area
+        # Blender stores impulse. Keep the conversion used to author this
+        # bond so changing the simulation clock preserves material strength.
+        obj["physika_bond_step"] = dt
+        joint.breaking_threshold = strength * stress * area * dt
     layer.objects.active = src
     if src.rigid_body:
         bpy.ops.rigidbody.object_remove()

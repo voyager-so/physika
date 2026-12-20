@@ -84,6 +84,8 @@ print("PASS signed zero in hull asset identities")
 
 
 class Effects:
+    manifest = dict(intent=[dict(kind="debris", name="Wood")], streams={"4": "debris:Wood/debris"})
+
     def ticks(self):
         return range(1)
 
@@ -100,6 +102,8 @@ class Effects:
     def column(self, k, table, name):
         if k:
             return b""
+        if name == "id":
+            return np.array([4 << 48], "<u8").tobytes()
         if name == "material":
             return np.array([1], "<u4").tobytes()
         if name.startswith("rigid.") and name != "rigid.euler":
@@ -108,7 +112,15 @@ class Effects:
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    dust.sequence(Effects(), [Path(tmp)], 1, [dict(voxel=.125)])
+    effects = Effects()
+    effects.path = Path(tmp)
+    folder = effects.path / "vdb/dust.0"
+    folder.mkdir(parents=True)
+    grid = openvdb.FloatGrid()
+    grid.name = "density"
+    grid.getAccessor().setValueOn((-5, 2, 9), .375)
+    openvdb.write(str(folder / "000000.vdb"), grids=[grid])
+    dust.sequence(effects, [Path(tmp)], 1, [dict(voxel=.125)])
     grid = openvdb.read(str(Path(tmp) / "dust_0000001.vdb"), "density")
     assert grid.getAccessor().getValue((-5, 2, 9)) == .375
     assert grid.activeVoxelCount() == 1
@@ -117,7 +129,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert obj["physika_material"] == "wood"
         assert obj.data.attributes["birth"].data[0].value == 7
         path, = Path(tmp).glob("physika_debris_*/*.pc2")
-        samples = np.fromfile(path, "<f4", offset=32).reshape(3, 2, 3)
+        samples = np.fromfile(path, "<f4", offset=32).reshape(1, 2, 3)
         assert np.all(samples == (.5, -.25, .125))
 print("PASS VDB transpose and PC2 debris intervals")
 

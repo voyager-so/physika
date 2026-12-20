@@ -6,7 +6,7 @@
 
 At frame 168, **0** rock centres in Physika and **11,619** in Blender were below Z = −1 m.
 
-Benchmarked with the 0.2.0 exporter on Blender 5.2.1, AMD EPYC 9B14, shared Linux x64 host. Physika took **5 min 10 s** vs **53 min 33 s** for Blender (10.4×). [Benchmark and settings](../../docs/benchmarks.md#avalanche).
+Benchmarked with a pre-release build of 0.1.0 on Blender 5.2.1, AMD EPYC 9B14, shared Linux x64 host. Physika took **5 min 28 s** vs **53 min 33 s** for Blender (9.8×). [Benchmark and settings](../../docs/benchmarks.md#avalanche).
 
 Three substeps and six iterations are below Blender defaults. This test catches deep escapes. The five collision hulls come from Poly Haven’s CC0 rock_07, rock_09, moon_rock_01, moon_rock_04 and moon_rock_06 scans. Only rendering fetches the detailed scans.
 

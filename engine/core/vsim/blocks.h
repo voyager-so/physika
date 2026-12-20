@@ -76,6 +76,10 @@ public:
 
 // A physical range is owned by one hash. Only a previously committed
 // reference may name another pack. JSON member order is immaterial.
+inline Block reference(Value v) {
+  return {parse_hash(v["hash"].str()), v["pack"].str(), v["offset"].number(),
+          v["bytes"].number(block_size)};
+}
 struct Layout {
   Catalog &known;
   string current;
@@ -83,8 +87,7 @@ struct Layout {
   Blocks blocks(Value a) {
     Blocks out;
     a.each([&](Value v) {
-      Block b{parse_hash(v["hash"].str()), v["pack"].str(),
-              v["offset"].number(), v["bytes"].number(block_size)};
+      auto b=reference(v);
       auto [it, fresh] = known.emplace(b.hash, b);
       if (fresh) {
         check(b.pack == current && ranges.emplace(b.offset, b.bytes).second,

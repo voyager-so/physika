@@ -110,20 +110,20 @@ w.point_cache.frame_end = s.frame_end
 for source in sources:
     v.debris(source, amount=0.025)
 
-# Dust from the concrete supports. Keep each five-storey section separate
-# for compositing. Decks and glass contribute rigid fragments and chips.
-sections = {}
+# One shared volume lets the plumes from all supports interact.
+# Decks and glass contribute rigid fragments and chips.
+supports = set()
 for obj in w.constraints.all_objects:
     joint = obj.rigid_body_constraint
     if joint and joint.use_breaking:
         for piece in (joint.object1, joint.object2):
             if piece.name.startswith(("Core", "Pier")):
-                sections.setdefault(int(piece.location.z / (5 * 3.25)), set()).add(piece)
-for section, pieces in sorted(sections.items()):
-    v.smoke(
-        sorted(pieces, key=lambda o: o.name),
-        name=f"Supports {section + 1}",
-        voxel=0.48,
-        amount=8,
-        turbulence=6,
-    )
+                supports.add(piece)
+v.smoke(
+    sorted(supports, key=lambda o: o.name),
+    name="Supports",
+    material="concrete_dust",
+    voxel=0.65,
+    amount=8,
+    turbulence=6,
+)

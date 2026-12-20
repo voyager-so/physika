@@ -12,6 +12,6 @@ def __getattr__(name):
     addon = sys.modules[bpy.types.PHYSIKA_PT_scene.__module__]
     if name == "_addon":
         return addon
-    if name in {"cloth", "liquid", "soft", "grains", "collider"}:
+    if name in {"soft", "grains", "collider"}:
         addon.help(name)
     return getattr(addon, name)

@@ -1,0 +1,7 @@
+# Mesa's software Vulkan driver locks its shared compiler state with futexes
+# that ThreadSanitizer cannot see. Concurrent pipeline creation on one device is
+# valid Vulkan. The driver is unloaded with its instance, which rules out
+# called_from_lib, so match reports with driver frames.
+race:libvulkan_lvp.so
+# The Vulkan loader and the driver's LLVM take their own locks in either order.
+deadlock:libLLVM

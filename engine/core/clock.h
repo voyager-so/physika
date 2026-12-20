@@ -18,7 +18,12 @@ class Rational {
   std::string text_ = "0";
 };
 struct Span { int64_t ticks; Rational dt; };
-struct Tick { int64_t k; Rational time, dt; };
+struct Tick {
+  int64_t k;
+  Rational time, dt;
+  // Scene-relative time at substep boundary 0 through steps, rounded once.
+  double boundary(const Rational &origin, uint32_t step, uint32_t steps) const;
+};
 class Clock {
  public:
   Clock(Rational t0, std::vector<Span>);

@@ -16,12 +16,18 @@ namespace physika::fracture {
 struct Equilibrium {
   using Vector = std::array<double, 6>;
   struct Block {
-    double m[6][6]{};
+    Vector m[6]{};
     void add_product(const Block& a, const Block& b, double sign) {
-      for (int i = 0; i < 6; ++i)
-        for (int k = 0; k < 6; ++k)
-          for (int j = 0; j < 6; ++j)
-            m[i][j] += sign * a.m[i][k] * b.m[k][j];
+      // Accumulate one row locally so the six independent columns stay
+      // in registers without changing the summation order within a column.
+      for (int i = 0; i < 6; ++i) {
+        Vector row = m[i];
+        for (int k = 0; k < 6; ++k) {
+          double scale = sign * a.m[i][k];
+          for (int j = 0; j < 6; ++j) row[j] += scale * b.m[k][j];
+        }
+        m[i] = row;
+      }
     }
     Block transpose() const {
       Block t;

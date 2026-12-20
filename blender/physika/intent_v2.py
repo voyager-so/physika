@@ -3,11 +3,17 @@
 from collections import defaultdict
 from fractions import Fraction
 from struct import Struct
+import os
 
 import numpy as np
 
 from . import identity
-from .schema import FRACTURE, PLAYBACK, playback_material
+from .schema import FRACTURE, PLAYBACK, gas_clip, playback_material
+
+
+def export_path(path):
+    """NUL-terminated CLI path, native bytes on POSIX and UTF-8 on Windows."""
+    return (os.fspath(path).encode("utf-8") if os.name == "nt" else os.fsencode(path)) + b"\0"
 
 
 def columns(roles, specs):
@@ -36,9 +42,10 @@ SCHEMAS = {
                         "break_force:f32:N area:f32:m^2 material:u32")
               + columns(0, f"rigid.order:u32 rigid.anchor_P:f32x3:m rigid.anchor_orient:f32x4 {JOINT}")),
     "events": columns(1, "kind:u32 tick:i64:tick frac:f32 P:f32x3:m N:f32x3 v:f32x3:m/s impulse:f32:N*s "
+                      "linear_impulse:f32x3:N*s angular_impulse:f32x3:N*m*s "
                       "a:u64 b:u64 material:u32 site_first:u32 site_count:u32 link:u64 "
                       "rigid.speed:f32:m/s rigid.yield:f32 rigid.closing:f32:m/s rigid.source_v:f32x3:m/s rigid.emit:u8"),
-    "event_sites": columns(1, "P:f32x3:m area:f32:m^2"),
+    "event_sites": columns(1, "P:f32x3:m area:f32:m^2 v:f32x3:m/s"),
     "knots": columns(1, f"id:u64 frac:f32 {POSE} {VELOCITY}"),
     "debris": columns(1, "id:u64 P:f32x3:m rigid.euler:f32x3:rad scale:f32x3 material:u32 rigid.first:i64:tick rigid.last:i64:tick"),
     "rigid.pose": columns(0, f"id:u64 {POSE} scale:f32x3 mode:u8 relative_P:f32x3:m relative_orient:f32x4 relative_scale:f32x3"),
@@ -51,6 +58,8 @@ SCHEMAS = {
                            "global:u8 project:u8 seed:u32 origin:f32x3:m axis:f32x3 distance:f32x3 radial:f32x3 "
                            "payload:u32x4 fps:f32 weight:f32 strength:f32 damping:f32 flow:f32 size:f32 noise:f32"),
 }
+SCHEMAS["fluid.field"] = SCHEMAS["rigid.field"] + columns(
+    0, "grid_origin:f32x3:m velocity_scale:f32 impulse_rate:f32")
 TYPES = {"u8": "u1", "u32": "<u4", "u64": "<u8", "i32": "<i4", "i64": "<i8", "f32": "<f4"}
 LINKS = ("FIXED", "POINT", "HINGE", "SLIDER", "PISTON", "GENERIC", "GENERIC_SPRING", "MOTOR")
 UNIT = (0, 0, 0, 1)
@@ -100,15 +109,39 @@ def local_frame(pieces, identifier, anchor):
 
 class Writer:
     @staticmethod
-    def allocate(scene, slots, bodies, joints):
-        return identity.allocate(scene, slots, bodies, joints)
+    def allocate(scene, slots, bodies, joints, extra=()):
+        return identity.allocate(scene, slots, bodies, joints, extra)
+
+    @staticmethod
+    def liquid_source(scene, key):
+        from .records import OWNERS
+        return scene[OWNERS][key]
+
+    @staticmethod
+    def liquid_box(obj):
+        from .liquid import _box
+        return _box(obj)
 
     local_frame = staticmethod(local_frame)
 
     def __init__(self, scene, slots, bodies, joints, records, first, last):
         from . import physika_vsim
         self.codec = physika_vsim
-        objects, ordered, self.entries, registry = self.allocate(scene, slots, bodies, joints)
+        records = [dict(r) for r in records]
+        schemas = SCHEMAS.copy()
+        extra = []
+        for row in records:
+            if row["kind"]!="liquid":
+                continue
+            obj = self.liquid_source(scene, row["targets"][0])
+            if "bounds" not in row:
+                center, radius = self.liquid_box(obj)
+                row.update(zip(("x","y","z","sx","sy","sz"),map(float,(*center,*(2*radius)))))
+            schemas[f"liquid.{len(extra)}"] = columns(3,"P:f32x3:m v:f32x3:m/s liquid.weight:f32 liquid.area:f32:m2 liquid.age:f32:s liquid.phase:u32 liquid.id:u64")
+            if row.get("transfer") == "APIC":
+                schemas[f"liquid.{len(extra)}"] += columns(2, "liquid.Cx:f32x3 liquid.Cy:f32x3 liquid.Cz:f32x3")
+            extra.append(obj)
+        objects, ordered, self.entries, registry = self.allocate(scene, slots, bodies, joints, extra)
         self.first = first
         self.last = last - first
         self.render = scene.render
@@ -119,13 +152,33 @@ class Writer:
         self.samples = defaultdict(list)
         self.poses = {}
         smoke = [r for r in records if r["kind"] == "smoke"]
-        density = dict(columns(1, "density:f32:1/m")[0], **{"class": "fog"}, background=[0])
-        grids = {f"dust.{i}": dict(h=r["voxel"], fields=[density], clip=None) for i, r in enumerate(smoke)}
+        density = dict(columns(3, "density:f32:1/m")[0], **{"class": "fog"}, background=[0])
+        velocity = dict(columns(3, "vel:f32x3:m/s")[0], **{"class": "vector"}, background=[0, 0, 0])
+        grids = {f"dust.{i}": dict(h=r["voxel"], fields=[density, velocity], clip=None)
+                 for i, r in enumerate(smoke)}
+        for i, row in enumerate(r for r in records if r["kind"] == "fire"):
+            fields = [dict(c, **{"class": "fog"}, background=[0])
+                      for c in columns(3, "density:f32:1/m fuel:f32:kg/m^3 temperature:f32:K flame:f32")]
+            fields.append(dict(columns(3, "vel:f32x3:m/s")[0], **{"class": "vector"}, background=[0]*3))
+            if "soot_color" in row:
+                fields.append(dict(columns(3, "color:f32x3")[0], **{"class": "vector"}, background=[0]*3))
+            h = row["voxel"]
+            clip = gas_clip(row["bounds"], h) if "bounds" in row else None
+            grids[f"fire.{i}"] = dict(h=h, fields=fields, clip=clip)
         streams = identity.streams(scene, records)
         self.manifest = dict(vsim=1, physika=2, up="+Z", units="SI", origin=[0, 0, 0], seed="0",
-                             intent=list(records), objects=registry, slots=ordered, streams=streams,
-                             imports=[], dense=[], schemas=SCHEMAS, grids=grids, prototypes=[],
+                             intent=[{k: v for k, v in r.items() if k != "bounds" or r["kind"] != "fire"} for r in records if r["kind"] != "force"],
+                             objects=registry, slots=ordered, streams=streams,
+                             imports=[], dense=[], schemas=schemas, grids=grids, prototypes=[],
                              engine=dict(build="", kernels={}, slang=""))
+        programs = [r for r in records if r["kind"] == "force"]
+        if programs:
+            ids = {entry["key"]: entry["piece"] for entry in self.entries.values()}
+            self.manifest["forces"] = [
+                dict(force=r["force"], torque=r["torque"], inputs=r["inputs"],
+                     targets=[ids[key] for key in r["targets"]],
+                     bodies={k: ids[key] for k, key in r["bodies"].items()})
+                for r in programs]
         self.tables = {"objects": table("objects", len(objects)), "materials": table("materials", len(PLAYBACK))}
         self.tables["objects"]["id"][:] = [int(item["id"]) for item in objects]
         self.tables["objects"]["key"][:] = np.arange(len(objects))
@@ -149,7 +202,9 @@ class Writer:
         tick = frame - self.first
         self.scales[tick] = scale
         if not tick:
-            self.manifest.update(gravity=gravity, rigid=dict(substeps=stepping[0], iterations=stepping[1]))
+            self.manifest.update(gravity=gravity, rigid=dict(
+                substeps=stepping[0], iterations=stepping[1],
+                friction_combine="product", restitution_combine="product"))
         else:
             self.sample(frame, "world", gravity, *stepping)
 
@@ -224,11 +279,14 @@ class Writer:
                         material[1], material[2], material[3], material[4],
                         rb.collision_margin, rb.deactivate_linear_velocity, rb.deactivate_angular_velocity)
 
-    def joint(self, obj, order, kind, a, b, anchor, settings):
+    def joint(self, obj, order, kind, a, b, anchor, settings, area=0.):
         data = self.tables["links"]
         i = identity.row(self.link(obj))
         data["type"][i] = LINKS.index(kind)
+        data["area"][i] = area
         data["rigid.order"][i] = order
+        # Blender takes spring equilibrium at this shared initial frame.
+        # Omitted linear_target and angular_target both mean zero offset.
         data["rigid.anchor_P"][i], data["rigid.anchor_orient"][i] = anchor[:3], anchor[3:7]
         for end, target in (("a", a), ("b", b)):
             identifier = self.piece(target)
@@ -269,7 +327,8 @@ def export_impact(writer, sources, columns):
         "impact.births": columns(1, "id:u64 parent:u64 mass:f32:kg points:u32 faces:u32"),
         "impact.vertices": columns(1, "P:f32x3:m"),
         "impact.faces": columns(1, "vertices:u32x3 source:i32"),
-        "impact.poses": columns(1, "id:u64 P:f32x3:m orient:f32x4"),
+        "impact.motion": columns(1, f"id:u64 frac:f32 {POSE} {VELOCITY}"),
+        "impact.poses": columns(1, f"id:u64 {POSE} {VELOCITY}"),
     })
     rows, vertices, triangles = [], [], []
     for obj, material in sources:

@@ -84,6 +84,8 @@ def intent():
     try:
         rows = json.loads(bpy.context.scene.get(STORE, "[]"))
         return validate_rows(rows)
+    except schema.UnsupportedModule:
+        raise
     except (TypeError, KeyError, ValueError, Error) as exc:
         raise Error("intent", "invalid", "Invalid scene records.", "Restore the scene's intent JSON.") from exc
 
@@ -136,9 +138,33 @@ def debris(targets, name=None, material=None, **overrides):
     return declare("debris", targets, name, material, overrides)
 
 
+@public("fire", "Check help('fire') and the target meshes.")
+def fire(targets, name=None, material=None, **overrides):
+    return declare("fire", targets, name, material, overrides)
+
+
 @public("smoke", "Check help('smoke') and the target meshes.")
 def smoke(targets, name=None, material=None, **overrides):
     return declare("smoke", targets, name, material, overrides)
+
+
+@public("liquid", "Check help('liquid') and the source volume.")
+def liquid(targets, name=None, material="water", **overrides):
+    return declare("liquid", targets, name, material, overrides)
+
+
+@public("force", "Check help('force') and the target rigid bodies.")
+def force(targets, force, *, name="force", torque="float3(0)", inputs=None, bodies=None):
+    scene = editable()
+    objects = [targets] if isinstance(targets, bpy.types.Object) else list(targets)
+    rows = intent()
+    def resolve(obj):
+        if not isinstance(obj, bpy.types.Object) or scene.objects.get(obj.name) != obj or not obj.rigid_body:
+            raise ValueError("Expected a rigid body in this scene")
+        return source(obj)
+    row = schema.force_row(rows, objects, resolve, name, force, torque, inputs, bodies)
+    save(rows)
+    return row
 
 
 def validate_targets(scene, ids, rows, emitters):
@@ -155,13 +181,40 @@ def validate_targets(scene, ids, rows, emitters):
             parent = parent.get(PARENT)
     for row in rows:
         kind = row["kind"]
-        for key in row["targets"]:
+        for key in [*row["targets"], *row.get("bodies", {}).values()]:
             obj = owners.get(key)
             if not isinstance(obj, bpy.types.Object) or scene.objects.get(obj.name) != obj:
                 raise Error(kind, "bad_target", f"{row['name']} has a missing source.",
                             "Restore the original object or replace the named record.",
                             path="targets", target=row["name"], record=row["name"])
+            if kind=="liquid":
+                from . import shared_collections
+                _, shared = shared_collections(scene)
+                if not obj.is_editable or len(obj.users_scene)>1 or any(c in shared for c in obj.users_collection):
+                    raise Error(kind,"bad_target","Liquid source is linked or shared by multiple scenes.",
+                                "Use a source object local to this scene.")
+                if len(row["targets"])!=1 or obj in ids or obj.animation_data or obj.parent or obj.constraints:
+                    raise Error(kind,"bad_target","Expected one stationary source.",help(kind)["targets"])
+                continue
+            if kind == "force":
+                if obj not in ids:
+                    raise Error(kind, "bad_target", "Missing rigid body.", "Bind a simulated object.")
+                continue
             indices = {ids[obj]} if obj in ids else set(fragments.get(obj, ()))
-            if not indices.intersection(emitters):
+            if not (indices if kind == "fire" else indices.intersection(emitters)):
                 raise Error(kind, "bad_target", f"{obj.name} cannot emit {kind}.", help(kind)["targets"],
                             path="targets", target=obj.name, record=row["name"])
+
+
+def mesh_declaration(kind):
+    spec = help(kind)
+
+    def record(obj, name=None, material=spec["material"], **overrides):
+        return declare(kind, obj, name, material, overrides)
+
+    record.__name__ = kind
+    record.__doc__ = spec["targets"] + " Example: " + spec["example"]
+    return public(kind, f"Check help('{kind}') and the target mesh.")(record)
+
+
+cloth = mesh_declaration("cloth")

@@ -8,7 +8,7 @@ Physika broke **4,517 joints**. Before the shaking, the first concrete pier was 
 
 Benchmarked with a pre-release build of 0.1.0 on Blender 5.2.1, AMD EPYC 9B14, shared Linux x64 host. Physika took **12.5 s with dust** vs **29.4 s without dust** for Blender (2.4×). [Benchmark and settings](../../docs/benchmarks.md#earthquake).
 
-The input is a synthetic waveform. The different joint behaviour and dust pass limit speed comparisons. Try the macro view for the window frame.
+The timing above predates the switch to smoke. The example now uses the mixed rubble preset. The input is a synthetic waveform. The different joint behaviour and dust pass limit speed comparisons. Try the macro view for the window frame.
 
 ## Run from the repository root
 

@@ -1,68 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Turn the engine's sparse density tiles into a native Volume sequence."""
+"""Install engine-written VDB sequences as native Volumes."""
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import tempfile
 
 import bpy
-import numpy as np
-
-COLORS = {"CONCRETE": (.68, .61, .52), "WOOD": (.55, .32, .14), "GLASS": (.78, .85, .87)}
-
-
-def write_frame(vdb, path, grid):
-    vdb.write(str(path), grids=[grid])
-    # File::write can silently lose the last buffer. A seekable VDB records
-    # the absolute end of each grid. Check it before mapping any leaf data.
-    with path.open("rb") as file:
-        # Magic, format and library versions, offsets flag, UUID. We emit
-        # no file metadata, one grid and three length-prefixed names.
-        file.seek(20)
-        offsets = file.read(1)
-        file.seek(36, 1)
-        counts = file.read(8)
-        for _ in range(3):
-            file.seek(int.from_bytes(file.read(4), "little"), 1)
-        file.seek(16, 1)  # grid and block offsets
-        end = int.from_bytes(file.read(8), "little")
-        if (offsets != b"\1" or counts != bytes(4) + (1).to_bytes(4, "little")
-                or end <= file.tell() or end != file.seek(0, 2)):
-            raise OSError(f"Incomplete dust frame {path.name}. Check free disk space, quota and file limits.")
-    if vdb.read(str(path), "density").activeVoxelCount() != grid.activeVoxelCount():
-        raise RuntimeError(f"Could not verify dust frame {path.name}")
+from .volume import COLORS, configure, shader
 
 
 def sequence(source, folders, frames, settings):
-    import openvdb as vdb
-    for k in range(frames):
-        for i, (folder, row) in enumerate(zip(folders, settings, strict=True)):
-            name = f"dust.{i}"
-            size = source.index(k)["grids"][name]["count"]
-            if not 0 <= size <= 131072:
-                raise ValueError("Dust frame exceeds tile limit")
-            keys = np.frombuffer(source.field(k, name, "keys"), "<i4").reshape(size, 3)
-            tiles = np.frombuffer(source.field(k, name, "density"), "<f4").reshape(size, 8, 8, 8)
-            grid = vdb.FloatGrid()
-            grid.name = "density"
-            grid.gridClass = vdb.GridClass.FOG_VOLUME
-            grid.transform = vdb.createLinearTransform(voxelSize=row["voxel"])
-            for origin, values in zip(keys, tiles):
-                grid.copyFromArray(values.T.copy(), ijk=tuple(map(int, origin)), tolerance=1e-6)
-            write_frame(vdb, folder / f"dust_{k+1:07}.vdb", grid)
-
-
-def shader(material, preset):
-    material.use_nodes = True
-    tree = material.node_tree
-    tree.nodes.clear()
-    out = tree.nodes.new('ShaderNodeOutputMaterial')
-    volume = tree.nodes.new('ShaderNodeVolumePrincipled')
-    volume.location.x = -320
-    volume.inputs["Color"].default_value = (*COLORS[preset], 1)
-    volume.inputs["Density"].default_value = 1
-    volume.inputs["Anisotropy"].default_value = .2
-    tree.links.new(volume.outputs[0], out.inputs["Volume"])
+    counts = {"dust": 0, "fire": 0}
+    for folder, row in zip(folders, settings, strict=True):
+        kind = "fire" if row.get("kind") == "fire" else "dust"
+        name = f"{kind}.{counts[kind]}"
+        counts[kind] += 1
+        for k in range(frames):
+            origin = source.path / "vdb" / name / f"{k:06}.vdb"
+            target = folder / f"dust_{k+1:07}.vdb"
+            shutil.copyfile(origin, target)
+            if not origin.stat().st_size or target.stat().st_size != origin.stat().st_size:
+                raise OSError(f"Incomplete volume frame {target.name}. Check free disk space.")
 
 
 def remove(obj):
@@ -72,7 +30,13 @@ def remove(obj):
         material = data.materials[0] if data.materials else None
         bpy.data.volumes.remove(data)
         if material and not material.users:
+            tree = material.node_tree
+            groups = {node.node_tree for node in tree.nodes if node.type == 'GROUP'
+                      and node.node_tree and node.node_tree.get("physika_volume")} if tree else set()
             bpy.data.materials.remove(material)
+            for group in groups:
+                if not group.users:
+                    bpy.data.node_groups.remove(group)
 
 
 def generated(scene):
@@ -89,11 +53,35 @@ def cached(scene, objects_in=generated):
     if not objects:
         return []
     from . import shared_collections
+    from .manta_import import visibility_record
     local, shared = shared_collections(scene)
     links = [(o, c) for o in objects for c in o.users_collection if c in local]
+    # A domain may use its own collection as a Fluid filter. Apply the
+    # same ownership check as publication, once per source across frames.
+    # Playback can still be in the old collection after a source move.
+    shared_by_source = {}
+
+    def shared_for(source):
+        if source not in shared_by_source:
+            _, shared_by_source[source] = shared_collections(scene, owner=source)
+        return shared_by_source[source]
+
     for obj, collection in links:
-        if collection in shared or not collection.is_editable:
-            raise RuntimeError(f"Move {obj.name} out of shared collection {collection.name} before clearing or rebaking")
+        source = obj.get("physika_domain")
+        if collection not in shared and collection.is_editable:
+            continue
+        if isinstance(source, bpy.types.Object) and collection.is_editable:
+            if collection not in shared_for(source):
+                continue
+        raise RuntimeError(f"Move {obj.name} out of shared collection {collection.name} before clearing or rebaking")
+    # Keep the record if the source moved away. An unused collection is
+    # harmless, but an instance can consume the source outside users_scene.
+    for obj in objects:
+        source, changes = visibility_record(obj)
+        if changes and (not source.is_editable or source.users_scene != (scene,)
+                        or shared_for(source).intersection(source.users_collection)):
+            raise RuntimeError(f"{source.name}: Make the source local and single-user in a "
+                               "non-instanced collection in this scene before clearing or rebaking")
     return links
 
 
@@ -147,8 +135,11 @@ def install(settings, path, scene, first, last, destination=None):
                 folders.append(Path(tempfile.mkdtemp(prefix="physika_dust_", dir=parent)))
             sequence(path, folders, last - first + 1, settings)
         for folder, row in zip(folders, settings):
-            data = bpy.data.volumes.new("Physika Dust")
-            obj = bpy.data.objects.new("Physika Dust " + row["name"], data)
+            fire = row.get("kind") == "fire"
+            label = "Physika Fire" if fire else "Physika Dust"
+            data = bpy.data.volumes.new(label)
+            obj = bpy.data.objects.new(label + " " + row["name"], data)
+            obj["physika_kind"] = "fire" if fire else "smoke"
             obj["physika_record"] = row["name"]
             objects.append(obj)
             obj["physika_dust_cache"] = True
@@ -160,9 +151,11 @@ def install(settings, path, scene, first, last, destination=None):
             data.frame_start = first
             data.frame_duration = last - first + 1
             data.sequence_mode = 'CLIP'
-            material = bpy.data.materials.new("Physika Dust")
+            configure(data)
+            material = bpy.data.materials.new(label)
             data.materials.append(material)
-            shader(material, row["material"].removesuffix("_dust").upper())
+            albedo = (.08, .065, .05) if fire else COLORS[row["material"]]
+            shader(material, row.get("albedo", albedo), fire, row["voxel"])
             scene.collection.objects.link(obj)
         with detached(previous):
             yield commit

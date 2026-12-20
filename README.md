@@ -18,9 +18,8 @@
 <p align="center"><b>The free, open-source physics engine for AI agents, starting in Blender.</b></p>
 
 <p align="center">
-  Describe a destruction shot to Claude Code or any other coding agent. It builds the scene in Blender,
-  bakes it, looks at the frames and fixes what it sees. Across eight benchmark scenes, Physika baked
-  <a href="#benchmarks">2.4× to 21.9× faster</a> than Blender’s built-in rigid body solver.
+  Bake Blender Cloth with Physika. Simulate liquids, rigid bodies and fracture in Blender or Python.
+  Smoke and fire are available in Preview.
 </p>
 
 <p align="center">
@@ -33,34 +32,27 @@
 </p>
 
 <p align="center">
-  <a href="examples/tower-split"><img src="docs/images/hero.webp" width="800" alt="The same 20,175-piece building and wrecking balls baked twice. Left, Blender: the building sags and warps before anything hits it, then folds over in one piece; 9 min 7 s to bake. Right, Physika: it stands still until the balls hit, then breaks into slabs and rubble; 1 min 52 s to bake."></a>
+  <a href="examples/tower-split"><img src="docs/images/hero.webp" width="800" alt="The same 20,175-piece building and wrecking balls baked twice. Left, the structure sags before impact in Blender. Right, it stands until impact in Physika."></a>
 </p>
 
 <p align="center">
-  Same building, same wrecking balls. Blender's starts collapsing before anything touches it:
-  <a href="docs/benchmarks.md#strengthened-tower">7,174 pieces</a> drop more than a metre first.
-  Ours stands until it's hit. <a href="examples/tower-split">Run it yourself</a>.
+  Same building, same wrecking balls. Watch the base before impact.
+  <a href="examples/tower-split">Run the comparison</a>.
 </p>
 
-**[100,000 rocks](docs/benchmarks.md#avalanche) in 5 min 10 s vs 53 min 33 s (10.4×).**
-**[145,408 dominoes](docs/benchmarks.md#domino-field) in 2 min 14 s vs 49 min 4 s (21.9×).**
+<a id="ways-to-use-physika"></a>
 
-**[994,098 dominoes](docs/benchmarks.md#million-dominoes) in 15 min 1 s** for the full bake (median of three).
-We estimate about 4 h for Blender from a measured 10,458-tile sample, or roughly 16× faster with Physika.
-
-## Ways to use Physika
+## Three ways to use Physika
 
 | | Best for | Start |
 | --- | --- | --- |
-| **Your coding agent** | Claude Code, Codex, Cursor or any agent that runs commands: describe the shot, it does the rest | [Paste this into your agent](#paste-this-into-your-agent), or add the skill: `npx skills add voyager-so/physika` |
-| **Blender** | Artists: a Bake button in Scene Properties, on Blender's own rigid body settings | [Install the extension](#install) |
-| **Plain Python** | Simulate without Blender and export USD or Alembic | [Build a scene with physika.Scene](docs/standalone.md) |
-| **Command line** | Pipelines and render farms: headless bakes with JSON reports | `uvx physika bake scene.blend --json` ([command line](python/README.md)) |
+| **Agent or CLI** | Describe the shot or run a headless bake with [JSON reports](python/README.md) | [Copy the prompt](#paste-this-into-your-agent) or install the skill with `npx skills add voyager-so/physika` |
+| **Blender** | Bake rigid bodies or import [Fluid domains](docs/bake-with-physika.md) and [Cloth modifiers](docs/cloth.md) | [Install the extension](#install) |
+| **Plain Python** | Build a scene, resume a take and export USD, Alembic, [glTF or VAT](docs/game-engines.md) | [Bake a wall](docs/standalone.md) |
+
+<!-- Insert approved release reel and stills here. -->
 
 ## Examples
-
-**[Tower split](examples/tower-split/)** · Blender took 9 min 7 s and Physika took 1 min 52 s
-for the filmed bakes. Before impact, 7,174 pieces dropped more than a metre in Blender and zero in Physika.
 
 After [installation](#install), try a four-frame bake. Change `physika` to `blender` for the built-in
 solver or remove `--tiny` for the complete shot.
@@ -70,9 +62,9 @@ blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- tower-s
 ```
 
 <table>
-<tr><td align="center" valign="top" width="33%"><a href="examples/million-dominoes"><img src="docs/images/gallery/million-dominoes.webp" width="260" alt="994,098 dominoes"></a><br><b>994,098 dominoes</b><br><a href="docs/benchmarks.md#million-dominoes">15 min 1 s</a> median, Blender ~4 h (est. from sample)</td><td align="center" valign="top" width="33%"><a href="examples/avalanche"><img src="docs/images/gallery/avalanche.webp" width="260" alt="100,000 rocks"></a><br><b>100,000 rocks</b><br><a href="docs/benchmarks.md#avalanche">0 vs 11,619</a> below Z = −1 m</td><td align="center" valign="top" width="33%"><a href="examples/implosion"><img src="docs/images/gallery/implosion.webp" width="260" alt="A 20-storey implosion"></a><br><b>A 20-storey implosion</b><br>7,448 pieces with dust and debris (experimental)</td></tr>
-<tr><td align="center" valign="top" width="33%"><a href="examples/supermarket"><img src="docs/images/gallery/supermarket.webp" width="260" alt="2,376 products"></a><br><b>2,376 products</b><br><a href="docs/benchmarks.md#supermarket">0 vs 178</a> dropped over 20 cm before contact</td><td align="center" valign="top" width="33%"><a href="examples/galton"><img src="docs/images/gallery/galton.webp" width="260" alt="20,032 steel balls"></a><br><b>20,032 steel balls</b><br><a href="docs/benchmarks.md#galton-board">2 min 30 s</a> through 748 pins</td><td align="center" valign="top" width="33%"><a href="examples/bowling"><img src="docs/images/gallery/bowling.webp" width="260" alt="5,151 pins"></a><br><b>5,151 pins</b><br>5,150 down in <a href="docs/benchmarks.md#bowling">61.7 s</a>, Blender 347 s</td></tr>
-<tr><td align="center" valign="top" width="33%"><a href="examples/earthquake"><img src="docs/images/gallery/earthquake.webp" width="260" alt="An earthquake"></a><br><b>An earthquake</b><br><a href="docs/benchmarks.md#earthquake">4,517 joints</a> break; in Blender a pier sinks before the quake</td><td align="center" valign="top" width="33%"><a href="examples/rube-goldberg"><img src="docs/images/gallery/rube-goldberg.webp" width="260" alt="A Rube Goldberg machine"></a><br><b>A Rube Goldberg machine</b><br>Gears, chains, ramps and dominoes</td><td align="center" valign="top" width="33%"><a href="examples/dominoes"><img src="docs/images/gallery/dominoes.webp" width="260" alt="145,408 dominoes"></a><br><b>145,408 dominoes</b><br><a href="docs/benchmarks.md#domino-field">2 min 14 s</a>, all tilted at least 64° at frame 70</td></tr>
+<tr><td align="center" valign="top" width="33%"><a href="examples/million-dominoes"><img src="docs/images/gallery/million-dominoes.webp" width="260" alt="994,098 dominoes"></a><br><b>994,098 dominoes</b><br><a href="docs/benchmarks.md#million-dominoes">Branching chains</a></td><td align="center" valign="top" width="33%"><a href="examples/avalanche"><img src="docs/images/gallery/avalanche.webp" width="260" alt="100,000 rocks"></a><br><b>100,000 rocks</b><br><a href="docs/benchmarks.md#avalanche">Check terrain contact</a></td><td align="center" valign="top" width="33%"><a href="examples/implosion"><img src="docs/images/gallery/implosion.webp" width="260" alt="A 20-storey implosion"></a><br><b>A 20-storey implosion</b><br>7,448 pieces with dust and debris (experimental)</td></tr>
+<tr><td align="center" valign="top" width="33%"><a href="examples/supermarket"><img src="docs/images/gallery/supermarket.webp" width="260" alt="2,376 products"></a><br><b>2,376 products</b><br><a href="docs/benchmarks.md#supermarket">Check shelf stability</a></td><td align="center" valign="top" width="33%"><a href="examples/galton"><img src="docs/images/gallery/galton.webp" width="260" alt="20,032 steel balls"></a><br><b>20,032 steel balls</b><br><a href="docs/benchmarks.md#galton-board">Galton board</a> through 748 pins</td><td align="center" valign="top" width="33%"><a href="examples/bowling"><img src="docs/images/gallery/bowling.webp" width="260" alt="5,151 pins"></a><br><b>5,151 pins</b><br><a href="docs/benchmarks.md#bowling">Pin collisions</a></td></tr>
+<tr><td align="center" valign="top" width="33%"><a href="examples/earthquake"><img src="docs/images/gallery/earthquake.webp" width="260" alt="An earthquake"></a><br><b>An earthquake</b><br><a href="docs/benchmarks.md#earthquake">Watch the pier</a> before the quake</td><td align="center" valign="top" width="33%"><a href="examples/rube-goldberg"><img src="docs/images/gallery/rube-goldberg.webp" width="260" alt="A Rube Goldberg machine"></a><br><b>A Rube Goldberg machine</b><br>Gears, chains, ramps and dominoes</td><td align="center" valign="top" width="33%"><a href="examples/dominoes"><img src="docs/images/gallery/dominoes.webp" width="260" alt="145,408 dominoes"></a><br><b>145,408 dominoes</b><br><a href="docs/benchmarks.md#domino-field">Watch the wave</a></td></tr>
 </table>
 
 [All 13 examples and rendering instructions](examples/) · [Jenga](examples/jenga/) ·
@@ -80,46 +72,76 @@ blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- tower-s
 
 ## Paste this into your agent
 
-> Install Physika into Blender with `uvx physika install-blender`, then run
-> `uvx physika doctor --json` and fix anything it reports. Make this shot:
-> **[describe your shot, for example: three iron balls knock the ground floor out of a
-> five-storey concrete building]**.
-> Write a Python script and run it with `blender -b --python-exit-code 1 -P script.py`.
-> In it, build the scene with Blender rigid bodies. Leave breakable meshes without a rigid
-> body so Physika uses the material density. Then `import physika as v` and use
-> `v.fracture(obj, material="concrete", count=200)`, `v.debris(obj)` and `v.smoke(obj)` on
-> whatever should break. For local damage, replace the fracture call with
-> `v.fracture(obj, mode="impact", min_size=0.05)`. Call `v.help("fracture")`, `v.help("debris")` and `v.help("smoke")`
-> for parameters and presets. Save the file, call `v.bake()`, save again, then
-> `v.preview([1, 48, 96], "stills")`. Open the stills and revise the scene from what you see,
-> calling `v.clear()` before each rebake. When a call fails, read `fix` in the error report
-> and do what it says. Show me the final stills and the baked .blend.
+> Make **[describe the shot and output]**. Write a script and verify a short bake first.
+> Choose the workflow by output. For a local wheel, install it with dependencies in a fresh
+> venv and use its Python and `physika` command throughout, in place of `uvx physika`.
+>
+> **Python exports** — Install `physika` (`physika[usd]` for USD). No Blender setup needed.
+> Use `import physika as pk`, `scene = pk.Scene()`, `pk.help("export")` and
+> `pk.help(module)` for standalone settings. Use metres, Z up and fresh paths.
+> Run `take = scene.bake("shot.vsim", frames=48)`. Inspect `take.inspect()`.
+> For campfire smoke use `scene.fire(wick, material="campfire", voxel=.05)` on a small exposed
+> rigid origin and `take.export_vdb("volumes")`. For water use `scene.liquid(pool, voxel=.1)`
+> on a stationary box, add a floor and walls, drop an active box with `scene.float_box(crate, density=500)` and
+> call `take.export("shot.abc")` or `take.export("shot.usdc")`. For cloth use a separate scene,
+> `scene.cloth(mesh, pins=[0, 1], wind=(5, 0, 0))` and `take.export("flag.vat")` for Godot
+> shader playback. Direct GLB animation is rigid only. For a short single-file cloth GLB,
+> sample the baked vertices into Blender shape keys, key their weights and export glTF morphs.
+>
+> **Blender projects** — Run `uvx physika install-blender` then `uvx physika doctor --json`.
+> Use the reported executable as BLENDER with the same profile. Avoid factory resets.
+> If Blender crashes at startup, check GPU access in the job environment before debugging the shot.
+> Run `"$BLENDER" -b --disable-autoexec input.blend --python-exit-code 1 -P script.py`
+> on a working copy. Omit input.blend for a new scene. Import `bpy` and `physika as v`.
+> Save before baking. For existing Mantaflow gas **or liquid**, activate the domain and call
+> `bpy.ops.physika.bake_gas()`. For an existing Cloth modifier use `bpy.ops.physika.bake_cloth()`.
+> Check FINISHED and translation blockers. Use `v.help("mantaflow")` for domains.
+>
+> **New Blender destruction** — Match scene and rigid cache end frames. Leave the wall without
+> a rigid body for material density. Use `v.fracture(wall, material="concrete", count=200)`,
+> `v.debris(wall)` and `v.smoke(wall)`. Drive a rigid striker through it. Check `v.help("force")`
+> for loads. Save, call `v.bake()`, verify breaks and gas, save again and inspect
+> `v.preview([1, 24, 48], "stills")` for a 48-frame shot. Call `v.clear()` before rebaking.
+> Read errors and their `fix`, check `gas_skipped` on combined bakes, and verify
+> motion and output files before delivering the shot with its external caches.
 
-Needs Blender 4.5+ on Apple Silicon (macOS 13+), Linux x64 (glibc 2.38+) or Windows x64. No GPU needed.
+Blender workflows need Blender 4.5+. Gas and liquids require Metal or Vulkan.
+Small [Blender Cloth imports](docs/cloth.md#how-the-importer-chooses-a-device) can run on CPU.
 [Agent manual](skills/physika/SKILL.md) · [Command line](python/README.md) · [Install by hand](#install)
 
 ## Why Physika
 
-- **Faster on big scenes.** [5.6× faster](docs/benchmarks.md#bowling) on 5,151 bowling pins. [Benchmarks](#benchmarks).
-- **Stability before impact.** The same tower holds still until it is hit, while
-  Blender's sheds [7,174 pieces](docs/benchmarks.md#strengthened-tower) first. In an
-  [earthquake scene](docs/benchmarks.md#earthquake), Blender's bake drops a pier through the
-  ground before the shaking starts. Meshes collide on their true surface, without
-  [Blender's implicit 4 cm margin](blender/README.md#differences-from-blenders-built-in-simulation).
+- **[Smoke and fire (Preview)](docs/smoke-fire.md).** Attach fuel to a moving object, time a burst
+  or emit dust when a wall breaks. For an existing gas or liquid domain choose
+  [Bake with Physika](docs/bake-with-physika.md) in Fluid settings and review the translation report.
+  Without a usable GPU, combined bakes skip gas and continue rigid motion, fracture and debris.
+
+- **Liquids.** [Drop a box into water](docs/standalone.md#bake-liquid) and let pressure push it back.
+  Export changing meshes, spray, foam and bubbles to Alembic or USD.
 - **Real destruction.** [Fracture](blender/README.md#fracture) concrete, stone, wood or glass into
   bonded pieces with detailed cut surfaces. Structures crack under their own weight, on their bearings or on impact.
   Breaks and impacts throw [chips](blender/README.md#chip-playback) and
   [dust](blender/README.md#volume-playback) that settle against the solids.
 - **Renders without the add-on.** Blender stores rigid motion in the .blend. Geometry Nodes
   instances read chip motion from mesh caches and dust uses a Volume sequence.
-  Send the .blend and its debris and dust folders together to the render farm.
-- **Built for agents.** Ten calls cover everything. One line with a material preset gives a
-  physical result, `v.help` returns every parameter with units and ranges, and every refusal
-  is JSON that names the fix. Bakes run headless from one command.
+  Send the .blend, debris and dust folders, cloth `.pc2` files and imported `physika_gas_*`
+  folders together to the render farm. Include `physika_liquid_*` for imported liquids. [Make imported Volume paths relative](docs/bake-with-physika.md)
+  before moving the project.
+- **Control motion.** [Drive a body](docs/standalone.md#apply-forces) with forces and torque
+  calculated every substep. Weld pieces into rigid compounds and read [impact events](engine/README.md#impact-events)
+  to time sound or animation.
+- **Cloth.** [Pin a flag](docs/cloth.md), set wind and bake several sheets together.
+  Keep the PC2 files with the scene for playback.
+- **Game engines.** [Play a GLB in Godot](docs/game-engines.md) or animate a single mesh
+  with textures. Unity and Unreal shader examples are untested.
+- **Built for agents.** Use `pk.help("bake")` in Python or `v.help("mantaflow")` in Blender.
+  Read the suggested fix in CLI error reports with `--json`.
 - **Free and open source.** [MIT or Apache-2.0 for the engine, GPL for the Blender add-on](#licence).
   Built on Jolt, the physics engine behind Horizon Forbidden West.
 
 ## The API
+
+Start in a saved Blender scene with a mesh called Wall, a camera and a cache range covering frames 1–48.
 
 ```python
 import bpy, physika as v
@@ -127,9 +149,10 @@ wall = bpy.data.objects["Wall"]
 
 v.fracture(wall, material="concrete", count=200, seed=1)  # bonded pieces on Blender's rigid body settings
 v.debris(wall)                                            # chips from the wall's breaks and impacts
-v.smoke(wall, material="concrete_dust")                   # dust from the same breaks
+v.smoke(wall)                                            # concrete dust from the same breaks
+# For mixed rubble, use v.smoke(wall, material="debris_dust", voxel=.1)
 bpy.ops.wm.save_mainfile()
-report = v.bake()                                         # everything in the scene together
+report = v.bake()                                         # rigid motion, chips and dust together
 bpy.ops.wm.save_mainfile()
 v.preview([1, 24, 48], "stills")                          # PNGs to look at
 v.help("smoke")                                           # parameters, units, ranges, presets, one example
@@ -145,7 +168,7 @@ Mistakes come back as data:
 ```json
 {"ok": false, "code": "smoke.unknown_key", "module": "smoke", "path": "voxle",
  "message": "Unknown smoke key 'voxle'. Did you mean 'voxel'?",
- "fix": "Valid keys are amount, voxel, turbulence"}
+ "fix": "Valid keys are swirl_size, disturbance, sharpening, vorticity, amount, voxel, turbulence"}
 ```
 
 The same works from a terminal: `uvx physika bake scene.blend --json` and
@@ -154,29 +177,15 @@ The same works from a terminal: `uvx physika bake scene.blend --json` and
 
 ## Benchmarks
 
-We timed full bakes in Blender 5.2.1 on a shared Linux AMD EPYC 9B14 host with 14 or 16 logical CPUs.
-The avalanche and both domino scenes use the 0.2.0 exporter. Other timings come from the 0.1.0 benchmarks.
-Times include export, simulation and cache installation. We report medians of three completed runs, except
-for Blender bakes over ten minutes (one run). For 994,098 dominoes, we estimated Blender’s time
-from a 10,458-tile sample. The eight scenes with completed bakes on both sides span **2.4× to 21.9×**.
-[Scenes, settings and method](docs/benchmarks.md).
-
-| Shot | Physika | Blender's bake | Speedup |
-| --- | ---: | ---: | ---: |
-| [Avalanche, 100,000 rocks](docs/benchmarks.md#avalanche) | 5 min 10 s | 53 min 33 s | 10.4× |
-| [Domino field, 145,408 tiles](docs/benchmarks.md#domino-field) | 2 min 14 s | 49 min 4 s | 21.9× |
-| [Supermarket, 2,376 products](docs/benchmarks.md#supermarket) | 10.9 s | 65.4 s | 6.0× |
-| [Strengthened tower, 20,175 pieces](docs/benchmarks.md#strengthened-tower) | 106.1 s | 449.9 s | 4.2× |
-| [Bowling, 5,151 pins](docs/benchmarks.md#bowling) | 61.7 s | 347.0 s | 5.6× |
-| [Earlier bowling field, 100,128 pins](docs/benchmarks.md#bowling) | 361.5 s | 915.6 s | 2.5× |
-| [Glass vase, 682 pieces](docs/benchmarks.md#glass-vase) | 20.9 s | 250.6 s | 12.0× |
-| [Earthquake, 1,837 bodies](docs/benchmarks.md#earthquake) | 12.5 s with dust | 29.4 s without dust | 2.4× |
-| [Million dominoes, 994,098 tiles](docs/benchmarks.md#million-dominoes) | 15 min 1 s | 4 h 0 min (est.) | 16.0× (est.) |
-| [Galton board, 20,032 balls](docs/benchmarks.md#galton-board) | 2 min 30 s | Stopped at 80.98 GiB | — |
+In development tests on Apple M2 Pro and NVIDIA L4, three 12 cm liquid scenes ran **1.9–2.4× as fast as Mantaflow**.
+These are ratios of median solve and mesh times with prescribed motion. Startup matters on
+short shots. On the L4 a 20-frame Quick Smoke bake took 1,508 ms immediately after install,
+271 ms warm and 459 ms in Blender's native solver.
+[See all six liquid comparisons, warm-up costs, Quick Smoke and cloth results](docs/benchmarks.md).
 
 ## Install
 
-Blender 4.5+ on Apple Silicon (macOS 13+), Linux x64 (glibc 2.38+) or Windows x64.
+Blender 4.5+ on Apple Silicon (macOS 13+), Linux x64 (glibc 2.28+) or Windows x64.
 
 **From PyPI.** Install into your Blender profile, check it and bake a saved scene:
 
@@ -197,18 +206,17 @@ enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**
 
 ## Limits
 
-- Rigid bodies and destruction only. Everything runs on the CPU.
+- Rigid bodies and destruction run on the CPU. Bake cloth separately. It cannot push rigid colliders back.
 - Moving meshes collide as convex pieces, so gaps under about 1% of an object's size can close.
-- Fracture cuts are flat faces. Chips bounce off solids and do not push them.
-- Dust is a first look, with at most 1,048,576 particles per plume. A bake that would exceed a
-  budget refuses before it starts and says what to change.
-- Keep each debris and dust folder beside its .blend, and call **Clear** before editing a baked scene.
+- Detailed cut surfaces affect rendering. Collision hulls stay simple. Chips bounce off solids and do not push them.
+- Gas uses sparse grids. If a plume exceeds available tiles, increase voxel width.
+- Keep external caches beside the .blend and use **Clear** before editing a baked scene.
 
 [Coverage and differences from Blender](blender/README.md#coverage)
 
 ## Roadmap
 
-Physika 0.2.1 simulates fracture dust on the CPU. GPU smoke, fire, liquids, cloth, soft bodies, sand, snow and mud are future work.
+Future work includes soft bodies, sand, snow and mud.
 
 ## Licence
 

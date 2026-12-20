@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
+#include "core/contact.h"
 #include "solvers/fracture/impact.h"
+#include "world/program.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,10 +20,6 @@
 namespace physika {
 // Right-handed. Metres, kilograms, seconds, radians. Quaternion XYZW.
 inline constexpr float coordinate_limit = 1e9f;
-// Bullet caps the combined coefficient. Individual Blender values can
-// be large enough that even a finite pair overflows a float product.
-inline float combined_friction(float a, float b) { return float(std::min(10.0, double(a) * b)); }
-
 struct Xform {
   float p[3], q[4], s[3];
 };
@@ -81,10 +79,13 @@ struct LinkSetup {
   std::string type;
   uint32_t a, b;
   int enabled, nocoll, breaking;
-  float force;
-  bool material_strength = false;
+  float force, torque = INFINITY;
+  bool material_strength = false, independent_limits = false;
   float break_force() const { return force; }
-  Xform xf;
+  Xform xf{}, frame_b{};
+  bool local_frames = false;
+  float distance[2]{}, swing[2]{}, twist[2]{};
+  float linear_target[3]{}, angular_target[3]{};
   struct Axis {
     float lo = 0, hi = -1, stiffness = 0, damping = 0;
   } axes[6];
@@ -92,6 +93,11 @@ struct LinkSetup {
     int enabled;
     float velocity, impulse;
   } motors[2];
+};
+
+struct CollisionError : std::runtime_error {
+  uint64_t piece;
+  CollisionError(uint64_t piece, const std::string &message) : std::runtime_error(message), piece(piece) {}
 };
 
 struct BudgetError : std::runtime_error {
@@ -111,20 +117,13 @@ struct Chips : Sources {
   int material;
   float amount;
 };
-struct Dust : Sources {
-  std::string material;
-  float voxel = 0, amount = 0, turbulence = 0;
-};
 struct Settings {
+  core::ContactRules contact;
   uint64_t seed = 0;
-  std::vector<Dust> dust;
   std::vector<Chips> chips;
-  bool emits_dust() const {
-    return std::any_of(dust.begin(), dust.end(), [](const Dust &d) { return d.amount > 0; });
-  }
   float debris = -1;
-  bool needs_events() const { return debris > 0 || emits_dust(); }
-  bool effects() const { return debris >= 0 || !dust.empty(); }
+  uint32_t event_consumers = 0;
+  bool needs_events() const { return event_consumers || debris > 0; }
   float gravity[3]{}, time_scale = 0;
   int substeps = 0, iterations = 0, f0 = 0, f1 = 0;
   float dt = 0;
@@ -187,6 +186,8 @@ struct Field {
   std::array<unsigned char, 256> permutation{};
 };
 struct Changes {
+  struct Load { std::array<float,3> force, torque, end_force, end_torque; };
+  std::map<size_t, Load> loads;
   std::map<size_t, Field> fields;
   std::map<size_t, Material> materials;
   std::map<size_t, std::array<float, 3>> sizes;
@@ -214,6 +215,7 @@ struct RigidSetup {
   const uint32_t *rows;
   const float *v, *w;
   bool has_fields = false;
+  std::vector<world::Program> programs;
   std::map<int, Changes> changes;
   Settings settings;
   std::vector<PieceSetup> bodies;

@@ -11,6 +11,7 @@ import json
 import math
 import struct
 import subprocess
+import warnings
 
 import numpy as np
 import physika_cli
@@ -21,17 +22,17 @@ from .take import Take
 
 
 @contextmanager
-def executable():
+def executable(binary="physika_engine"):
     with TemporaryDirectory() as tmp, ZipFile(physika_cli.HERE / "extension.zip") as archive:
-        (member,) = [n for n in archive.namelist() if Path(n).stem == "physika_engine"]
+        (member,) = [n for n in archive.namelist() if Path(n).stem == binary]
         path = Path(archive.extract(member, tmp))
         path.chmod(0o700)
         yield path
 
 
-def solve(source, output, threads, checkpoint_every, resume=None):
+def solve(source, output, threads, checkpoint_every, resume=None, *, export_gas=None):
     with executable() as engine:
-        args = [engine, source, output]
+        args = [engine, "export", "gas", output] if export_gas else [engine, source, output]
         for option, value in (
             ("--threads", threads),
             ("--checkpoint-every", checkpoint_every),
@@ -39,16 +40,30 @@ def solve(source, output, threads, checkpoint_every, resume=None):
         ):
             if value is not None:
                 args.extend([option, str(value)])
-        result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        if result.returncode:
-            message = result.stderr.strip()
+        with subprocess.Popen(args, stdin=subprocess.PIPE if export_gas else subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+            ready = None
+            if export_gas:
+                try:
+                    export_gas(source)
+                    ready = intent_v2.export_path(source)
+                except BaseException:
+                    process.kill()
+                    raise
+            _, stderr = process.communicate(ready)
+        messages = stderr.decode("utf-8", errors="replace")
+        if process.returncode:
+            message = messages.strip()
             terminal = message.splitlines()[-1] if message else ""
             if terminal.startswith("ERROR {"):
                 detail = json.loads(terminal[6:])
                 error = Error(detail["module"], "engine", detail["message"], detail["fix"])
                 error.report, error.code = detail, detail["code"]
                 raise error
-            raise ValueError(message or f"Engine exit {result.returncode}")
+            raise ValueError(message or f"Engine exit {process.returncode}")
+        for line in messages.splitlines():
+            if line.startswith("WARNING "):
+                warnings.warn(line[8:], stacklevel=2)
     return Take(output)
 
 
@@ -92,12 +107,23 @@ class Item:
         return self.props[key]
 
 
+def liquid_box(obj):
+    from .liquid_surface import box_bounds
+    return box_bounds(rotate(obj.orient, obj.vertices) + obj.position)
+
+
 class Writer(intent_v2.Writer):
     @staticmethod
-    def allocate(scene, slots, bodies, joints):
+    def allocate(scene, slots, bodies, joints, extra=()):
         return identity.registry(
-            scene, slots, bodies, joints, lambda n: lambda o: o.key, lambda o: o.parent, Item
+            scene, slots, bodies, joints, lambda n: lambda o: o.key, lambda o: o.parent, Item, extra
         )
+
+    @staticmethod
+    def liquid_source(scene, key):
+        return scene.sources[key]
+
+    liquid_box = staticmethod(liquid_box)
 
     @staticmethod
     def impact_geometry(obj):
@@ -162,8 +188,64 @@ class Registry(dict):
 class Scene:
     """Independent scene. SI units, Z up, local vertices relative to the body origin."""
 
-    help = staticmethod(schema.help)
+    @staticmethod
+    @public("help", "Pass a module name.")
+    def help(module):
+        spec = schema.help(module)
+        if module == "bake":
+            return dict(ok=True, module=module, example='take = scene.bake("shot.vsim", frames=48)',
+                        targets="Use a fresh directory and at least two frames. Bake cloth separately.",
+                        output="Check take.inspect()['report'].get('gas_skipped') for gas. See pk.help('export').")
+        if module == "rigid":
+            return dict(ok=True, module=module, example='scene.sphere("Ball", .2, position=(0, 0, 2), mass=10)',
+                        targets="Use scene.box, scene.sphere or scene.mesh. SI units, Z up. Set static=True "
+                                "for a fixed collider or velocity=(x, y, z) in m/s for a moving body.")
+        if module == "export-vdb":
+            spec["example"] = 'take.export_vdb("volumes")'
+        for key in ("example", "example_spring"):
+            if spec.get(key, "").startswith("v."):
+                spec[key] = "scene." + spec[key][2:]
+        if module == "fracture":
+            spec["mass"] = "Set mass in kg on the active body before fracture. Pieces share it by volume."
+        if module in ("smoke", "fire"):
+            spec["export"] = ('Check take.inspect()["report"].get("gas_skipped") before '
+                              'take.export_vdb("volumes"). Use a fresh directory.')
+        if module == "fire":
+            spec["example"] = 'scene.fire(wick, material="campfire", voxel=.05)'
+        if module == "debris":
+            spec["output"] = "Chip poses in the take. Export animated rigid geometry with take.export('chips.glb')."
+        if module == "liquid":
+            spec.update(targets="An axis-aligned scene box. Other bodies participate in two-way coupling.",
+                        example='scene.liquid(pool, material="water", voxel=.05)',
+                        output="Liquid markers and rigid poses in the take. Export surfaces as USD or Alembic.")
+            spec["parameters"]["velocity"] = dict(type="float3", unit="m/s", min=-100, max=100)
+            spec["parameters"]["flows"] = dict(type="list", source="stationary scene box",
+                behavior=["geometry", "inflow", "outflow"], velocity="XYZ m/s")
+            spec["output"] += " Takes with phases also export spray, foam and bubble points."
+            spec["crate"] = "Use scene.float_box(crate, density=500) on an active box. Density is in kg/m³."
+            spec["export"] = 'take.export("water.abc") or take.export("water.usdc") with the usd extra.'
+        if module == "cloth":
+            spec["blender_mass"] = (
+                "Blender Cloth Mass is kg per vertex. Subdividing without reducing Mass makes cloth heavier "
+                "in both solvers. Set Mass = density (kg/m²) × rest area (m²) / vertex count. "
+                "A typical flag uses 0.1–0.2 kg/m²."
+            )
+            spec.update(output="Take with world positions and velocities, USD, Alembic and VAT.",
+                        targets="One triangle mesh per sheet. Bake separately with only static colliders.",
+                        export='take.export("flag.vat") writes mesh.glb, EXRs and vat.json. '
+                               'Use a VAT shader for animation in Godot. Direct GLB tracks are rigid only.',
+                        example='scene.cloth(mesh, material="cotton", pins=[0, 1], wind=(5, 0, 0))')
+            spec["parameters"].update(pins=dict(type="vertex indices", unit="zero-based"),
+                                      wind=dict(type="float3", unit="m/s", min=-100, max=100))
+            from .fabric import OPTIONS
+            spec["parameters"].update(deepcopy(OPTIONS))
+            spec["parameters"]["pressure"]["description"] = (
+                "Constant normal load in Pa. Volume feedback is available through Blender Cloth import.")
+            for preset in spec["presets"].values():
+                preset["pins"] = []
+        return spec
 
+    @public("scene", "Use a positive frame rate and three finite gravity components.")
     def __init__(self, *, fps=24, gravity=(0, 0, -9.81), substeps=10, iterations=10):
         self._registry = Registry()
         try:
@@ -174,8 +256,19 @@ class Scene:
             raise Error("scene", "fps", "Invalid frame rate.", "Use a positive frame rate.", path="fps") from None
         self._registry.render = SimpleNamespace(fps=rate, fps_base=1)
         self.gravity = vector(gravity).tolist()
-        self.stepping = substeps, iterations
+
+        def steps(key, value):
+            # Validate the integer the manifest will serialize, including IntEnum.
+            if type(value) is not bool and issubclass(type(value), int):
+                count = int.__int__(value)
+                if 1 <= count <= 32767:
+                    return count
+            raise Error("scene", key, f"Invalid {key}.", "Use an integer from 1 to 32767.", path=key)
+
+        self.stepping = steps("substeps", substeps), steps("iterations", iterations)
         self.bodies, self.joints, self.records = [], [], []
+        self._cloth = {}
+        self._flows = {}
         self._names = {}
         self._items = {}
 
@@ -281,6 +374,7 @@ class Scene:
         position=None,
         orient=(0, 0, 0, 1),
         break_force=math.inf,
+        break_torque=None,
         disable_collisions=True,
     ):
         if a is b or a not in self.bodies or b not in self.bodies or a.static and b.static:
@@ -289,16 +383,19 @@ class Scene:
             raise ValueError("Remove joints from impact bodies")
         if kind not in ("FIXED", "POINT", "HINGE", "SLIDER", "PISTON") or not break_force >= 0:
             raise ValueError("Invalid joint kind or break force")
+        if break_torque is not None and not break_torque >= 0:
+            raise ValueError("Expected a nonnegative break torque")
         anchor = np.r_[
             (a.position + b.position) / 2 if position is None else vector(position), rotation(orient)
         ]
         j = self._add(name)
+        j.break_torque = break_torque
         j.ends, j.kind, j.anchor = (a, b), kind, anchor
         j.settings = (break_force, True, disable_collisions, *([(0, -1, 0, 0)] * 6), (0, 0), (0, 0), (0, 0))
         self.joints.append(j)
         return j
 
-    @public("fracture", "Use a closed editable mesh in Object Mode and check fracture parameters.")
+    @public("fracture", "Fracture a closed active body before adding joints. Check pk.help('fracture').")
     def fracture(
         self,
         obj,
@@ -315,14 +412,6 @@ class Scene:
         strength = cut.validate(material, count, strength, seed, detail, relief)
         if mode == "impact" and (detail is not None or relief != 1):
             raise ValueError("Render detail and relief apply to precut fracture")
-        if detail not in (None, 0) or relief not in (0, 1):
-            raise Error(
-                "fracture",
-                "unsupported",
-                "Render detail requires Blender Geometry Nodes.",
-                "Use detail=0 for standalone fracture.",
-                path="detail",
-            )
         if (
             obj not in self.bodies
             or obj.static
@@ -350,14 +439,16 @@ class Scene:
         if mode != "precut":
             raise ValueError("Choose impact or precut fracture")
         with executable() as engine:
-            pieces, bonds = cut.cells(
+            pieces, bonds, origin, points = cut.cells(
                 engine,
                 schema.playback_material(material).upper(),
                 count,
                 seed,
-                obj.vertices.tolist(),
-                obj.faces.tolist(),
-                np.array,
+                obj.vertices,
+                obj.faces,
+            )
+            renders, _, _ = cut.surfaces(
+                engine, pieces, bonds, points, obj.faces, material, detail, relief
             )
         density = obj.mass / sum(p[0] for p in pieces.values())
         names = [f"{obj.name}_piece_{i}" for i in pieces] + [
@@ -368,29 +459,38 @@ class Scene:
         if self._items.keys() & set(names):
             raise ValueError("Fracture names already in use")
         parts = {}
+        shift = rotate(obj.orient, origin)
+        position = obj.position + shift
         for i, (volume, center, points, faces) in pieces.items():
             offset = rotate(obj.orient, center)
             part = self.mesh(
                 f"{obj.name}_piece_{i}",
                 np.asarray(points) - center,
                 [f[1:] for f in faces],
-                position=obj.position + offset,
+                position=position + offset,
                 orient=obj.orient,
                 mass=density * volume,
                 material=obj.material,
-                velocity=obj.velocity + np.cross(obj.angular_velocity, offset),
+                velocity=obj.velocity + np.cross(obj.angular_velocity, shift + offset),
                 angular_velocity=obj.angular_velocity,
             )
+            if i in renders:
+                _, xyz, triangles = renders.pop(i)
+                # The collision payload in part.data remains the coarse hull.
+                part.vertices = (xyz - center).astype(np.float32)
+                part.faces = triangles[:, 1:]
             part.parent = obj
             part.props["physika_fracture_material"] = material
             parts[i] = part
-        for i, (a, b, area) in enumerate(bonds):
-            self.joint(
+        for i, (a, b, area, anchor) in enumerate(bonds):
+            bond = self.joint(
                 f"{obj.name}_bond_{i}",
                 parts[a],
                 parts[b],
+                position=position + rotate(obj.orient, np.asarray(anchor)),
                 break_force=strength * schema.FRACTURE[material][1] * area,
             )
+            bond.props["physika_bond_area"] = area
         obj.props["physika_fracture_material"] = material
         self.bodies.remove(obj)
         return dict(pieces=len(parts), bonds=len(bonds))
@@ -411,26 +511,153 @@ class Scene:
             self._names[kind + ":" + items[0].key] = row["name"]
         return deepcopy(row)
 
+    def _source(self, obj):
+        if (obj not in self.bodies or obj.kind != "BOX"
+                or obj.velocity.any() or obj.angular_velocity.any()):
+            raise schema.bad("liquid", "Choose a stationary, axis-aligned box from this scene")
+        return liquid_box(obj)
+
+    def _domain(self, domain, flows):
+        from .liquid_surface import source_union
+
+        center, half = self._source(domain)
+        bounds = [(center-half).tolist(), (center+half).tolist()]
+        inputs, keys = [], set()
+        for flow in flows:
+            if not isinstance(flow, dict) or set(flow) - {"source", "behavior", "velocity"}:
+                raise ValueError("Use flow dictionaries with source, behavior and optional velocity")
+            obj = flow.get("source")
+            center, half = self._source(obj)
+            if obj is domain or obj.key in keys:
+                raise ValueError("Give each flow a separate source box inside the domain")
+            keys.add(obj.key)
+            mode = str(flow.get("behavior", "geometry")).upper()
+            if mode not in ("GEOMETRY", "INFLOW", "OUTFLOW"):
+                raise ValueError("Use geometry, inflow or outflow")
+            v = vector(flow.get("velocity", (0,0,0)))
+            if (np.abs(v)>100).any() or (mode == "OUTFLOW" and v.any()):
+                raise ValueError("Use velocity components within ±100 m/s and zero for drains")
+            box = dict(center=center.tolist(), size=(2*half).tolist(), velocity=v.tolist(),
+                       behavior=("FLUX" if "velocity" in flow else "RESERVOIR") if mode == "INFLOW" else mode)
+            inputs.append(dict(flow_behavior=mode, use_inflow=True, boxes=[box]))
+        boxes = list(source_union(inputs, bounds))
+        if not any(box["behavior"] != "OUTFLOW" for box in boxes):
+            raise ValueError("Place an inflow or geometry source inside the domain")
+        return keys, dict(bounds=bounds, boxes=boxes)
+
+    def _sources(self):
+        keys = {r["targets"][0] for r in self.records if r["kind"] == "liquid"}
+        for sources, _ in self._flows.values():
+            keys.update(sources)
+        return keys
+
+    @public("liquid", "Use an axis-aligned source box and a material from help('liquid').")
+    def liquid(self, domain, name=None, material=None, *, velocity=None, flows=None, **overrides):
+        """Fill a box or supply domain flows.
+
+        An inflow without a velocity replenishes missing volume. A supplied
+        velocity prescribes flux through every inward face of the source.
+        Set inflow=1 for an initially empty continuous source.
+        """
+        self._source(domain)
+        if flows is not None:
+            if velocity is not None or {"inflow","vx","vy","vz"}.intersection(overrides):
+                raise ValueError("Specify behavior and velocity on the individual flows")
+            keys, options = self._domain(domain, flows)
+            row = self._declare("liquid", domain, name, material, overrides)
+            self._flows[row["name"]] = keys, options
+            return self._domain_row(row)
+        if velocity is not None:
+            for axis, value in zip("xyz", vector(velocity)):
+                if "v" + axis in overrides:
+                    raise ValueError("Specify velocity or individual components once")
+                overrides["v" + axis] = float(value)
+        inflow = overrides.get("inflow", 0)
+        if inflow not in (0, 1) or (inflow and not any(overrides.get("v"+a, 0) for a in "xyz")):
+            raise ValueError("Use inflow=1 with a nonzero velocity")
+        overrides["inflow"] = int(inflow)
+        row = self._declare("liquid", domain, name, material, overrides)
+        self._flows.pop(row["name"], None)
+        return row
+
+    def _domain_row(self, row):
+        for key in ("inflow", "vx", "vy", "vz"):
+            row.pop(key)
+        row.update(deepcopy(self._flows[row["name"]][1]))
+        return row
+
+    @public("liquid", "Use an active scene box and a positive density in kg/m³.")
+    def float_box(self, box, *, density):
+        if box not in self.bodies or box.kind != "BOX" or box.static:
+            raise schema.bad("liquid", "Choose an active box from this scene")
+        mass = float(density) * float(np.prod(box.dimensions))
+        if not 0 < mass <= 1e9:
+            raise ValueError("Use a density giving positive mass up to 1e9 kg")
+        box.mass = mass
+        return box
+
+    @public("cloth", "Use a scene mesh, zero-based pin indices and wind in m/s.")
+    def cloth(self, mesh, name=None, material=None, *, pins=(), wind=None, **overrides):
+        if mesh not in self.bodies:
+            raise schema.bad("cloth", "Choose a mesh from this scene.")
+        indices = list(pins)
+        if any(isinstance(i, bool) or not isinstance(i, (int, np.integer))
+               or not 0 <= i < len(mesh.vertices) for i in indices):
+            raise ValueError("Invalid cloth pin index")
+        if wind is not None:
+            for axis, value in zip("xyz", vector(wind)):
+                if "wind_" + axis in overrides:
+                    raise ValueError("Specify wind or individual components once")
+                overrides["wind_" + axis] = float(value)
+        from .fabric import controls
+        options = controls(len(mesh.vertices), indices, overrides)
+        row = self._declare("cloth", mesh, name, material, overrides)
+        self._cloth[row["name"]] = options
+        return dict(row, **deepcopy(options))
+
     @public("debris", "Check help('debris') and the target meshes.")
     def debris(self, targets, name=None, material=None, **overrides):
         return self._declare("debris", targets, name, material, overrides)
+
+    @public("fire", "Check help('fire') and the target meshes.")
+    def fire(self, targets, name=None, material=None, **overrides):
+        return self._declare("fire", targets, name, material, overrides)
 
     @public("smoke", "Check help('smoke') and the target meshes.")
     def smoke(self, targets, name=None, material=None, **overrides):
         return self._declare("smoke", targets, name, material, overrides)
 
     def intent(self):
-        return schema.validate_rows(deepcopy(self.records))
+        rows = schema.validate_rows(deepcopy(self.records))
+        for row in rows:
+            if row["kind"] == "liquid" and row["name"] in self._flows:
+                self._domain_row(row)
+            if row["kind"] == "cloth":
+                row.update(deepcopy(self._cloth[row["name"]]))
+        return rows
 
     def remove(self, kind, name):
         if not isinstance(name, str) or not name.strip():
             raise Error("remove", "invalid_name", "Invalid record name.", "Use a nonempty name.", path="name")
-        schema.help(kind)
+        self.help(kind)
         for index, row in enumerate(self.records):
             if (row["kind"], row["name"]) == (kind, name):
+                if kind == "cloth":
+                    del self._cloth[name]
+                if kind == "liquid":
+                    self._flows.pop(name, None)
                 del self.records[index]
                 return True
         return False
+
+    @public("force", "Check help('force') and the target rigid bodies.")
+    def force(self, targets, force, *, name="force", torque="float3(0)", inputs=None, bodies=None):
+        objects = [targets] if isinstance(targets, Item) else list(targets)
+        def resolve(obj):
+            if obj not in self.bodies:
+                raise ValueError("Expected a rigid body in this scene")
+            return obj.key
+        return schema.force_row(self.records, objects, resolve, name, force, torque, inputs, bodies)
 
     @public("bake", "Check the scene, frame count and destination. Use a fresh take path.")
     def bake(self, path, *, frames, threads=None, checkpoint_every=None):
@@ -442,10 +669,33 @@ class Scene:
         for j in self.joints:
             if j.kind == "FIXED" and math.isfinite(j.settings[0]):
                 emitters.update(j.ends)
-        keys = {item.key for o in emitters for item in (o, o.parent) if item}
+
+        def target_keys(objects):
+            return {item.key for o in objects for item in (o, o.parent) if item}
+
+        kinds = {row["kind"] for row in self.records}
+        if "cloth" in kinds:
+            from .fabric import bake
+            if kinds != {"cloth"} or self.joints or checkpoint_every is not None or emitters:
+                raise ValueError("Bake cloth separately without joints, fracture or checkpoints")
+            return bake(self, path, frames)
+        sources = self._sources()
+        if sources:
+            if not sources <= {o.key for o in self.bodies} or any(
+                    o.key in sources for j in self.joints for o in j.ends):
+                raise schema.bad("liquid", "Keep liquid source boxes unfractured and free of joints")
+        breakable = target_keys(emitters)
+        outlets = target_keys(self.bodies) - sources if "fire" in kinds else set()
         by_key = {o.key: o.name for o in self._items.values()}
         for row in self.records:
             kind, name = row["kind"], row["name"]
+            if kind == "liquid":
+                continue
+            if kind == "force":
+                if not set(row["targets"] + list(row["bodies"].values())) <= {o.key for o in self.bodies} - sources:
+                    raise ValueError("Missing force program body")
+                continue
+            keys = outlets if kind == "fire" else breakable
             for key in row["targets"]:
                 if key not in keys:
                     target = by_key[key]
@@ -458,17 +708,45 @@ class Scene:
                         target=target,
                         record=name,
                     )
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "scene.vsim"
+            if kinds.intersection({"smoke", "fire"}):
+                return solve(source, path, threads, checkpoint_every,
+                             export_gas=lambda target: self._export(target, frames))
+            self._export(source, frames)
+            return solve(source, path, threads, checkpoint_every)
+
+    def _export(self, source, frames):
         # Initial IDs and simulation order both affect the ordering of break
         # events and therefore chip trajectories. Match the Blender adapter.
-        bodies = sorted(self.bodies, key=lambda body: body.name)
+        sources = self._sources()
+        self._registry.sources = {o.key: o for o in self.bodies if o.key in sources}
+        bodies = sorted((o for o in self.bodies if o.key not in sources), key=lambda body: body.name)
         joints = sorted(self.joints, key=lambda joint: joint.name)
-        writer = Writer(self._registry, bodies, bodies, joints, self.intent(), 1, frames)
+        # A source-only world still needs a rigid slot for the pressure service.
+        slots = bodies
+        if not bodies and sources:
+            domain = next(r["targets"][0] for r in self.records if r["kind"] == "liquid")
+            slots = [self._registry.sources[domain]]
+        writer = Writer(self._registry, slots, slots, joints, self.intent(), 1, frames)
+        if not bodies and slots:
+            obj = slots[0]
+            rb = SimpleNamespace(type="PASSIVE", kinematic=False, use_deactivation=False,
+                                 use_start_deactivated=False, use_margin=False, collision_margin=0,
+                                 deactivate_linear_velocity=0, deactivate_angular_velocity=0)
+            writer.body(obj, 0, rb, 0, False, (0,0,0,0,0,0,1,1,1,1),
+                        writer.shape("EMPTY", {}), 0, 0, (1,0,0,0,0), None)
+        if any(j.break_torque is not None for j in joints):
+            schemas = writer.manifest["schemas"] = dict(writer.manifest["schemas"])
+            schemas["links"] = schemas["links"] + intent_v2.columns(1, "break_torque:f32:N*m")
+            links = writer.tables["links"]
+            limits = links["break_torque"] = np.full(len(links["id"]), np.inf, dtype="<f4")
+            for j in joints:
+                if j.break_torque is not None:
+                    limits[identity.row(writer.link(j))] = j.break_torque
         writer.world(1, self.gravity, 1, self.stepping)
         for i, o in enumerate(bodies):
             writer.emit(o, i)
         for i, j in enumerate(joints):
-            writer.joint(j, i, j.kind, *j.ends, j.anchor, j.settings)
-        with TemporaryDirectory() as tmp:
-            source = Path(tmp) / "scene.vsim"
-            writer.write(source, None)
-            return solve(source, path, threads, checkpoint_every)
+            writer.joint(j, i, j.kind, *j.ends, j.anchor, j.settings, j.get("physika_bond_area", 0.))
+        writer.write(source, None)

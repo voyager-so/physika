@@ -43,6 +43,9 @@ typedef struct vs_page { uint64_t buffer, offset, bytes; } vs_page;  /* VkBuffer
 typedef struct vs_column { const char *table, *name; uint32_t type, lanes; uint64_t count;
                            const void *host;                   /* or NULL when device-resident */
                            const vs_page *pages; size_t n_pages; uint64_t ready; } vs_column; /* ready: timeline value */
+/* Rigid events (0.3.0+): kind 0 fracture, 1 pair onset, 4 contact emission.
+   For onset, N points a to b and linear_impulse is world N*s on b.
+   frac interpolates between the preceding tick and tick. */
 typedef struct vs_sample { int64_t tick; const char *time; /* "1001/24000" */ uint64_t generation;
                            const vs_column *columns; size_t count; const char *index_json;
                            /* New pack bytes and warnings for this tick, also described by the index. */
@@ -58,6 +61,14 @@ typedef struct vs_callbacks { void *ctx;
 vs_world *vs_open(const vs_open_info *, vs_world_info *, vs_error *);
 int  vs_load(vs_world *, const char *manifest, size_t, const char *scene, size_t,
              const vs_usage *, size_t, vs_read_chunk, void *ctx, vs_error *);    /* admission here */
+/* Inclusive, forward only. Rigid CPU polls progress before every tick, including
+   zero. Return nonzero there to stop before that tick, or from sample to stop
+   after committing it. VS_CANCELLED preserves completed ticks and leases.
+   Signal the callback through host state. Never race calls on one world.
+   For a backward seek restore a fresh world. Lease IDs and generations are
+   local to a world. After vs_close only vs_release is valid: leased data
+   and the world live until the last release, which then frees the world
+   (waiting, as vs_close does, for any host_wait on the host timeline). */
 int  vs_advance(vs_world *, int64_t to_tick, const vs_callbacks *, vs_error *);
 int  vs_lease(vs_world *, uint64_t generation, uint64_t *lease, vs_error *);   /* refused beyond `held` */
 void vs_release(vs_world *, uint64_t lease, uint64_t host_wait);  /* reuse after host_timeline reaches host_wait */

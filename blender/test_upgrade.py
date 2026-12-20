@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Upgrade from the published 0.1.0 extension to this build in one Blender session, then bake the demo.
 
-python3 blender/test_upgrade.py BLENDER EXTENSION_ZIP
+python3 blender/test_upgrade.py BLENDER EXTENSION_ZIP FIXTURE_DIR
+
+FIXTURE_DIR holds dominoes.blend and the platform ZIP from https://github.com/voyager-so/physika/releases/tag/v0.1.0.
 
 Installs with the operator behind Preferences > Add-ons > Install from Disk, once over an enabled 0.1.0 and
 once over a 0.1.0 that was used and then disabled, which leaves its modules imported. Each run uses a fresh
@@ -15,9 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
 
-RELEASE = "https://github.com/voyager-so/physika/releases/download/v0.1.0/"
 SHA256 = {
     "dominoes.blend": "b629d3e4da2441224be311736e95ce2a187053da63ff9997c584eec82ac927b0",
     "physika-0.1.0-linux-x64.zip": "a4afbcae8f7211d37fb908de9a10b65f7e733ebe00868f44a135f79cc8bb4177",
@@ -27,22 +27,21 @@ SHA256 = {
 NAME = "bl_ext.user_default.physika"
 
 
-def fetch(name, folder):
-    with urllib.request.urlopen(RELEASE + name, timeout=120) as response:
-        data = response.read()
-    if hashlib.sha256(data).hexdigest() != SHA256[name]:
-        raise ValueError(f"{name} does not match the published 0.1.0 release")
+def fixture(folder, name):
     path = folder / name
-    path.write_bytes(data)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != SHA256[name]:
+        raise ValueError(f"{name} does not match the published 0.1.0 release")
     return path
 
 
 def drive():
     blender, new = sys.argv[1], Path(sys.argv[2]).resolve(strict=True)
+    fixtures = Path(sys.argv[3]).resolve(strict=True)
     platform = {"darwin": "macos-arm64", "linux": "linux-x64", "win32": "windows-x64"}[sys.platform]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        old, demo = fetch(f"physika-0.1.0-{platform}.zip", tmp), fetch("dominoes.blend", tmp)
+        old = fixture(fixtures, f"physika-0.1.0-{platform}.zip")
+        demo = fixture(fixtures, "dominoes.blend")
         for mode in ("enabled", "disabled"):
             work = tmp / mode
             work.mkdir()
@@ -98,12 +97,18 @@ def check_replaced(previous, version):
     assert physika._addon is addon and dist_version("physika_api") == version, dist_version("physika_api")
 
 
-def install(path):
+def install(path, version):
     import bpy
+    import tomllib
+
     # Preferences > Add-ons > Install from Disk.
     result = bpy.ops.extensions.package_install_files(filepath=str(path), repo="user_default",
                                                       enable_on_install=True)
     assert result == {'FINISHED'}, result
+    # The operator can report FINISHED even when it failed to replace the directory.
+    manifest = Path(sys.modules[NAME].__file__).with_name("blender_manifest.toml")
+    installed = tomllib.loads(manifest.read_text(encoding="utf-8"))["version"]
+    assert installed == version, f"{manifest}: expected {version}, found {installed}"
 
 
 def disable():
@@ -117,7 +122,16 @@ def bake_demo(demo, path):
     import bpy
     shutil.copyfile(demo, path)
     bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
-    assert bpy.ops.physika.bake() == {'FINISHED'}
+    # Windows may still hold the executable open when Blender renames the
+    # installed package for the next upgrade. Run the same binary outside it.
+    addon = sys.modules[NAME]
+    engine = addon.ENGINE
+    if sys.platform == "win32":
+        addon.ENGINE = shutil.copyfile(engine, path.with_suffix(".exe"))
+    try:
+        assert bpy.ops.physika.bake() == {'FINISHED'}
+    finally:
+        addon.ENGINE = engine
     scene = bpy.context.scene
     assert scene.rigidbody_world.point_cache.is_baked
     scene.frame_set(scene.frame_end)
@@ -133,20 +147,20 @@ def upgrade():
     work = Path(work)
     with zipfile.ZipFile(new) as archive:
         version = tomllib.loads(archive.read("blender_manifest.toml").decode())["version"]
-    install(old)
+    install(old, "0.1.0")
     bake_demo(demo, work / "before.blend")
     previous = snapshot()
     if mode == "disabled":
         # Disabling keeps the add-on's modules imported, so enabling the new files reloads in place.
         disable()
-    install(new)
+    install(new, version)
     check_replaced(previous, version)
     bake_demo(demo, work / "after.blend")
     if mode == "disabled":
         # Then this version is the one replaced.
         previous = snapshot()
         disable()
-        install(new)
+        install(new, version)
         check_replaced(previous, version)
         bake_demo(demo, work / "again.blend")
 

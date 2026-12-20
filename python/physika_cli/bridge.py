@@ -45,7 +45,7 @@ def inspect_install(repair):
                 engine=str(engine), engine_present=present, engine_runnable=runnable)
 
 
-def process(source, output=None, frames=None, *, overwrite=False):
+def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
     if 'FINISHED' not in bpy.ops.wm.open_mainfile(filepath=source):
         raise RuntimeError(f"Cannot load {source}")
     if command == "inspect":
@@ -76,15 +76,19 @@ def process(source, output=None, frames=None, *, overwrite=False):
                 proc.wait()
                 raise
             if proc.returncode:
-                raise RuntimeError(error.decode(errors="replace") or f"Cannot publish {output}")
+                message = error.decode(errors="replace").strip()
+                if message.startswith("ERROR {"):
+                    message = json.loads(message[6:])["message"]
+                raise addon.Error("bake", "output_path", message or f"Cannot publish {output}",
+                                  "Close programs using the destination or choose another writable output folder.")
 
     def save(result, commit_dust=lambda: None):
-        cache = scene.rigidbody_world.point_cache
-        if not cache.is_baked or cache.use_disk_cache or not scene.rigidbody_world.enabled:
+        cache = scene.rigidbody_world.point_cache if cloth is None else None
+        if cloth is None and (not cache.is_baked or cache.use_disk_cache or not scene.rigidbody_world.enabled):
             raise RuntimeError("Missing embedded rigid body bake")
         print("Saving", output, flush=True)
         resources = (addon.bake_resources(scene, result["bodies"], saving=True)
-                     if hasattr(addon, "bake_resources") else nullcontext())
+                     if cloth is None and hasattr(addon, "bake_resources") else nullcontext())
         with resources:
             # Save a sibling copy so relative assets resolve exactly as they
             # will after publication. Never let Blender rotate the live file.
@@ -142,7 +146,10 @@ def process(source, output=None, frames=None, *, overwrite=False):
 
     if overwrite and sys.platform == "win32":
         windows_output("--check-replacement")
-    addon.bake_project(scene, target, save)
+    if cloth is not None:
+        save(addon.cloth_import.bake_modifier(bpy.context, scene.objects.get(cloth), addon.ENGINE, target))
+    else:
+        addon.bake_project(scene, target, save)
 
 
 def write_report(result):
@@ -151,10 +158,14 @@ def write_report(result):
 
 report, command, *paths = sys.argv[sys.argv.index("--") + 1:]
 try:
+    cloth = None
+    if command == "bake" and len(paths) >= 4 and paths[2] == "--cloth":
+        cloth = paths.pop(3)
+        paths.pop(2)
     overwrite = command == "bake" and paths[-1] == "--overwrite"
     if overwrite:
         paths.pop()
-    result = process(*paths, overwrite=overwrite) if paths else inspect_install(command == "install-blender")
+    result = process(*paths, overwrite=overwrite, cloth=cloth) if paths else inspect_install(command == "install-blender")
 except Exception as exc:
     result = getattr(exc, "report", dict(ok=False, code="cli.failed", module="cli", message=str(exc),
                                          fix="Check the project and run physika doctor --json."))

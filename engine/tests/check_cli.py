@@ -201,4 +201,26 @@ def check(root):
 
 with TemporaryDirectory() as temp:
     check(Path(temp))
+
+# Multiple requests share one process but no world state. A live export
+# interrupted before the path arrives must not create an output directory.
+with TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    fresh = base / "fresh"
+    run(source, fresh)
+    def field(path):
+        return str(path).encode("utf8") + b"\0"
+    outputs = [base / "first Ω", base / "second"]
+    requests = b"warm\0" + b"".join(b"bake\0" + field(source) + field(path) for path in outputs)
+    p = subprocess.run([engine, "--worker-v1"], input=requests, capture_output=True, timeout=60)
+    assert not p.returncode and p.stdout.splitlines().count(b"END") == 2, p
+    for path in outputs:
+        for pattern in ("ticks/*", "packs/*", "checkpoints/*"):
+            for item in fresh.glob(pattern):
+                assert item.read_bytes() == (path / item.relative_to(fresh)).read_bytes(), item
+    missing = base / "unpublished"
+    p = subprocess.run([engine, "--worker-v1"], input=b"export\0gas\0" + field(missing),
+                       capture_output=True, timeout=60)
+    assert p.returncode and b"END" not in p.stdout.splitlines() and not missing.exists(), p
+    assert b"ERROR " in p.stdout, p
 print("PASS CLI")

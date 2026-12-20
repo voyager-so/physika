@@ -18,6 +18,7 @@ Hash parse_hash(std::string_view);
 class Assets {
  public:
   Hash insert(Bytes);
+  void erase(Hash h) { data_.erase(h); }
   ByteView at(Hash) const;
   const std::map<Hash, Bytes> &all() const noexcept { return data_; }
  private:

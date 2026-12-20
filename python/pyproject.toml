@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "physika"
-version = "0.2.1"
-description = "Bake rigid bodies in plain Python or Blender and export simulation takes"
+version = "0.3.0"
+description = "Bake cloth, liquids and rigid bodies in Python or Blender, with smoke and fire in Preview"
 license = "(MIT OR Apache-2.0) AND GPL-3.0-or-later AND MIT AND Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -23,6 +23,6 @@ Issues = "https://github.com/voyager-so/physika/issues"
 physika = "physika_cli:main"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["physika_cli/__init__.py", "physika_cli/bridge.py", "physika/__init__.py", "physika/scene.py", "physika/take.py", "physika/formats.py", "physika/alembic/CMakeLists.txt", "physika/alembic/main.cpp"]
+only-include = ["physika_cli/__init__.py", "physika_cli/bridge.py", "physika/__init__.py", "physika/scene.py", "physika/fabric.py", "physika/take.py", "physika/formats.py", "physika/gltf.py", "physika/vat.py", "physika/publish.py", "physika/flipbook.py", "physika/alembic/CMakeLists.txt", "physika/alembic/main.cpp", "physika/alembic/NOTICE"]
 
 [tool.hatch.build.hooks.custom]

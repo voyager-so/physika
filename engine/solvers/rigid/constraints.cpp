@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "state.h"
 #include "inertia.h"
+#include "iterations.h"
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Constraints/PointConstraint.h>
 
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
@@ -40,6 +43,7 @@ void Solver::State::update_locks(size_t i) {
   for (int a = 0; a < 3; ++a)
     if (mask & (1 << a)) s.MakeFixedAxis(SixDOFConstraintSettings::EAxis(a));
   axis_locks[i] = s.Create(Body::sFixedToWorld, body);
+  axis_locks[i]->SetNumVelocityStepsOverride(iteration_override(settings.iterations));
   sys.AddConstraint(axis_locks[i]);
 }
 
@@ -53,6 +57,7 @@ void Solver::State::add_constraints(std::vector<LinkSetup> &joints) {
   for (size_t i = 0; i < joints.size(); ++i) {
     if (!joints[i].enabled) continue;  // includes bonds consumed by glue
     cons[i] = build(joints[i], dt);
+    cons[i].c->SetNumVelocityStepsOverride(iteration_override(settings.iterations));
     sys.AddConstraint(cons[i].c);
     ++stats.constraints;
   }
@@ -83,19 +88,60 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
   Body *b2 = locks.TryGetBody(ids[second]);
   Quat q = to_quat(c.xf);
   Vec3 p(c.xf.p[0], c.xf.p[1], c.xf.p[2]);
+  Quat q2 = q;
+  Vec3 p2 = p;
+  auto space = EConstraintSpace::WorldSpace;
+  if (c.local_frames) {
+    // Local metres are relative to the piece origin. Stay in local space
+    // to retain small offsets even far from the world origin.
+    space = EConstraintSpace::LocalToBodyCOM;
+    p -= b1->GetShape()->GetCenterOfMass();
+    p2 = Vec3(c.frame_b.p[0], c.frame_b.p[1], c.frame_b.p[2]) - b2->GetShape()->GetCenterOfMass();
+    q2 = to_quat(c.frame_b);
+  }
   Vec3 ax = q * Vec3::sAxisX(), ay = q * Vec3::sAxisY(), az = q * Vec3::sAxisZ();
+  Vec3 bx = q2 * Vec3::sAxisX(), by = q2 * Vec3::sAxisY(), bz = q2 * Vec3::sAxisZ();
   Ref<Constraint> con;
   // Jolt requires a fixed joint for a zero-width hinge or slider.
   bool locked_hinge = c.type == "HINGE" && c.axes[5].lo == c.axes[5].hi;
   bool locked_slider = c.type == "SLIDER" && c.axes[0].lo == c.axes[0].hi;
   if (locked_hinge || locked_slider) c.type = "FIXED";
-  if (c.type == "FIXED") {
+  // At zero radius there is no radial direction. Constrain all three translations.
+  bool pin = c.type == "DISTANCE" && c.distance[1] == 0;
+  if (pin) c.type = "POINT";
+  if (c.type == "DISTANCE") {
+    DistanceConstraintSettings s;
+    s.mSpace = space;
+    s.mPoint1 = RVec3(p);
+    s.mPoint2 = RVec3(p2);
+    s.mMinDistance = c.distance[0];
+    s.mMaxDistance = c.distance[1];
+    con = s.Create(*b1, *b2);
+  } else if (c.type == "CONE_TWIST") {
+    SwingTwistConstraintSettings s;
+    s.mSpace = space;
+    s.mPosition1 = RVec3(p);
+    s.mPosition2 = RVec3(p2);
+    s.mTwistAxis1 = ax;
+    // Jolt builds (twist, plane cross twist, plane) as its XYZ basis.
+    s.mPlaneAxis1 = az;
+    s.mTwistAxis2 = bx;
+    s.mPlaneAxis2 = bz;
+    s.mPlaneHalfConeAngle = c.swing[0];
+    s.mNormalHalfConeAngle = c.swing[1];
+    s.mTwistMinAngle = c.twist[0];
+    s.mTwistMaxAngle = c.twist[1];
+    con = s.Create(*b1, *b2);
+  } else if (c.type == "FIXED") {
     FixedConstraintSettings s;
-    s.mSpace = EConstraintSpace::WorldSpace;
+    s.mSpace = space;
     s.mAutoDetectPoint = false;
-    s.mPoint1 = s.mPoint2 = RVec3(p);
-    s.mAxisX1 = s.mAxisX2 = ax;
-    s.mAxisY1 = s.mAxisY2 = ay;
+    s.mPoint1 = RVec3(p);
+    s.mPoint2 = RVec3(p2);
+    s.mAxisX1 = ax;
+    s.mAxisX2 = bx;
+    s.mAxisY1 = ay;
+    s.mAxisY2 = by;
     if (locked_slider) s.mPoint1 += ax * c.axes[0].lo;
     if (locked_hinge) {
       Quat offset = Quat::sRotation(az, c.axes[5].lo);
@@ -105,15 +151,21 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
     con = s.Create(*b1, *b2);
   } else if (c.type == "POINT") {
     PointConstraintSettings s;
-    s.mSpace = EConstraintSpace::WorldSpace;
-    s.mPoint1 = s.mPoint2 = RVec3(p);
+    // Reduce the residual from integrating a rotating lever by 0.8^32 < 0.001.
+    s.mNumPositionStepsOverride = 32;
+    s.mSpace = space;
+    s.mPoint1 = RVec3(p);
+    s.mPoint2 = RVec3(p2);
     con = s.Create(*b1, *b2);
   } else if (c.type == "HINGE") {
     HingeConstraintSettings s;
-    s.mSpace = EConstraintSpace::WorldSpace;
-    s.mPoint1 = s.mPoint2 = RVec3(p);
-    s.mHingeAxis1 = s.mHingeAxis2 = az;  // Blender's hinge turns about the constraint object's Z
-    s.mNormalAxis1 = s.mNormalAxis2 = ax;
+    s.mSpace = space;
+    s.mPoint1 = RVec3(p);
+    s.mPoint2 = RVec3(p2);
+    s.mHingeAxis1 = az;
+    s.mHingeAxis2 = bz;  // Blender's hinge turns about the constraint object's Z
+    s.mNormalAxis1 = ax;
+    s.mNormalAxis2 = bx;
     auto &a = c.axes[5];
     if (a.lo <= a.hi) {
       require(a.lo >= -JPH_PI && a.hi <= JPH_PI, "hinge limits must be within +/- pi");
@@ -126,9 +178,13 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
     con = s.Create(*b1, *b2);
   } else if (c.type == "SLIDER") {
     SliderConstraintSettings s;
-    s.mPoint1 = s.mPoint2 = RVec3(p);
-    s.mSliderAxis1 = s.mSliderAxis2 = ax;
-    s.mNormalAxis1 = s.mNormalAxis2 = ay;
+    s.mSpace = space;
+    s.mPoint1 = RVec3(p);
+    s.mPoint2 = RVec3(p2);
+    s.mSliderAxis1 = ax;
+    s.mSliderAxis2 = bx;
+    s.mNormalAxis1 = ay;
+    s.mNormalAxis2 = by;
     auto &a = c.axes[0];
     if (a.lo <= a.hi) {
       float offset = std::clamp(0.f, a.lo, a.hi);
@@ -140,9 +196,13 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
   } else {
     using Axis = SixDOFConstraintSettings::EAxis;
     SixDOFConstraintSettings s;
-    s.mPosition1 = s.mPosition2 = RVec3(p);
-    s.mAxisX1 = s.mAxisX2 = ax;
-    s.mAxisY1 = s.mAxisY2 = ay;
+    s.mSpace = space;
+    s.mPosition1 = RVec3(p);
+    s.mPosition2 = RVec3(p2);
+    s.mAxisX1 = ax;
+    s.mAxisX2 = bx;
+    s.mAxisY1 = ay;
+    s.mAxisY2 = by;
     s.mSwingType = ESwingType::Pyramid;
     Vec3 locked_angles = Vec3::sZero();
     for (int i = 0; i < 6; ++i) {
@@ -168,14 +228,18 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
         s.mMotorSettings[i].mSpringSettings = SpringSettings(ESpringMode::StiffnessAndDamping, a.stiffness, a.damping);
     }
     if (!locked_angles.IsNearZero()) {
-      Quat frame2 = q * Quat::sEulerAngles(locked_angles).Conjugated();
+      Quat frame2 = q2 * Quat::sEulerAngles(locked_angles).Conjugated();
       s.mAxisX2 = frame2.RotateAxisX();
       s.mAxisY2 = frame2.RotateAxisY();
     }
     auto *six = static_cast<SixDOFConstraint *>(s.Create(*b1, *b2));
     con = six;
-    // Position motors restore the initial joint frame independently of hard stops.
+    // Position motors drive the authored equilibrium independently of hard stops.
     if (c.type == "GENERIC_SPRING") {
+      auto &t = c.linear_target;
+      auto &r = c.angular_target;
+      six->SetTargetPositionCS(Vec3(t[0], t[1], t[2]));
+      six->SetTargetOrientationCS(Quat::sEulerAngles(Vec3(r[0], r[1], r[2])));
       for (int i = 0; i < 6; ++i)
         if (!six->IsFixedAxis(Axis(i)) && s.mMotorSettings[i].mSpringSettings.HasStiffnessOrDamping())
           six->SetMotorState(Axis(i), EMotorState::PositionAndVelocity);
@@ -196,7 +260,7 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
   }
   con->SetEnabled(c.enabled != 0);
   uint64_t pair = c.enabled && c.nocoll ? PairFilter::key((uint32_t)first, (uint32_t)second) : 0;
-  return {c.type, con, c.break_force(), c.breaking != 0, true,
+  return {c.type, con, c.break_force(), c.torque, c.breaking != 0, true,
           c.type == "FIXED" && !locked_hinge && !locked_slider, pair, b1->GetID(), b2->GetID()};
 }
 

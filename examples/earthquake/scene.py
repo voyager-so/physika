@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-from settings import tiny
+from settings import tiny, subset
 import bpy as b
 import random
 import numpy as np
@@ -216,4 +216,6 @@ sources = {
     for o in (j.object1, j.object2)
     if not o.rigid_body.kinematic
 }
-v.smoke(sorted(sources, key=lambda o: o.name), voxel=0.15, amount=0.5)
+# The CPU comparison exercises the rigid workload on both engines.
+if not subset:
+    v.smoke(sorted(sources, key=lambda o: o.name), material="debris_dust", voxel=0.15, amount=0.5)

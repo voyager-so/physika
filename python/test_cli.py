@@ -25,9 +25,13 @@ class TestCLI(unittest.TestCase):
         cls.missing = cls.cli("doctor", success=False)
         cls.installed = [cls.cli("install-blender") for _ in range(2)]
         cls.info = cls.cli("doctor")
-        subprocess.run([cls.info["blender"], "-b", "--factory-startup", "--python-exit-code", "1",
-                        "--python", GENERATOR, "--", cls.root, "dominoes-1k", "glued-1k"],
-                       env=cls.env, check=True)
+        cases = ("dominoes-1k", "glued-1k")
+        if scenes := cls.env.get("PHYSIKA_TEST_SCENES"):
+            for case in cases:
+                shutil.copyfile(Path(scenes) / (case + ".blend"), cls.root / (case + ".blend"))
+        else:
+            subprocess.run([cls.info["blender"], "-b", "--factory-startup", "--python-exit-code", "1",
+                            "--python", GENERATOR, "--", cls.root, *cases], env=cls.env, check=True)
 
     @classmethod
     def cli(cls, *args, success=True, profile=None):
@@ -39,6 +43,13 @@ class TestCLI(unittest.TestCase):
         if result["ok"] != success:
             raise AssertionError(result)
         return result
+
+    def test_missing_cloth(self):
+        scene = self.root / "dominoes-1k.blend"
+        target = self.root / "missing-cloth.blend"
+        result = self.cli("bake", scene, "--cloth", "No such mesh", "-o", target, success=False)
+        self.assertIn("mesh with Cloth", result["message"])
+        self.assertFalse(target.exists())
 
     def test_inspect_scene(self):
         source = GENERATOR.with_name("break.vsim")
@@ -59,10 +70,18 @@ class TestCLI(unittest.TestCase):
         manifest["intent"][0]["implicit"] = True
         source.write_text(json.dumps(manifest))
         self.assertEqual(self.cli("inspect", source, success=False)["code"], "smoke.unknown_key")
+        self.assertEqual(set(spec["presets"]), {"concrete_dust", "wood_dust", "glass_dust", "debris_dust", "steam", "demolition_dust"})
         self.assertEqual(spec["presets"]["wood_dust"]["profile"]["fall"], .28)
         result = subprocess.run(["physika", "help", "--json"], capture_output=True, text=True)
         self.assertEqual(json.loads(result.stdout)["code"], "cli.arguments")
-        self.assertEqual(self.cli("help", "liquid", success=False)["code"], "liquid.unsupported")
+        self.assertEqual(self.cli("help", "liquid")["material"], "water")
+        self.assertIn("v.bake()", self.cli("help", "bake")["example"])
+        self.assertIn("bake_gas", self.cli("help", "mantaflow")["example"])
+        self.assertIn("shape keys", self.cli("help", "export")["cloth"])
+        self.assertIn(".vsim", self.cli("help", "export-vdb")["example"])
+        unsupported = self.cli("help", "grains", success=False)
+        self.assertEqual(unsupported["code"], "grains.unsupported")
+        self.assertIn(self.cli("help", "force")["module"], unsupported["fix"])
         self.assertFalse(self.missing["installed"])
         self.assertTrue(all(result["enabled"] for result in self.installed))
         info = self.info
@@ -116,24 +135,31 @@ assert not s.rigidbody_world.point_cache.is_baked
 for call, code in [(lambda: v.smoke(wall, voxl=.2), "smoke.unknown_key"),
                    (lambda: v.smoke([], amount=1), "smoke.bad_target"),
                    (lambda: v.smoke(wall, voxel=0), "smoke.unsupported"),
-                   (lambda: v.cloth(wall), "cloth.unsupported")]:
+                   (lambda: v.cloth(wall, wind_x=101), "cloth.unsupported")]:
     try:
         call()
         raise AssertionError(code)
     except v.Error as exc:
         assert exc.report["fix"] and exc.code == code
-assert not hasattr(v, "liquid") and v.intent() == []
+assert callable(v.liquid) and not hasattr(v, "grains") and v.intent() == []
 assert v.help("smoke")["parameters"]["voxel"]["unit"] == "m"
 v.smoke(wall)
-v.bake(s)
-other = bpy.data.scenes.new("Archive")
-volume, = (o for o in s.objects if o.get("physika_dust_cache"))
-other.collection.objects.link(volume.copy())
-with bpy.context.temp_override(point_cache=s.rigidbody_world.point_cache):
-    assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
-bpy.ops.wm.save_as_mainfile(filepath=str(Path("dust.blend").resolve()))
+report = v.bake(s)
+if report["gas_skipped"]:
+    assert any("Metal or Vulkan GPU" in w for w in report["warnings"])
+    assert s.rigidbody_world.point_cache.is_baked
+    Path("gas-skipped").touch()
+else:
+    other = bpy.data.scenes.new("Archive")
+    volume, = (o for o in s.objects if o.get("physika_dust_cache"))
+    other.collection.objects.link(volume.copy())
+    with bpy.context.temp_override(point_cache=s.rigidbody_world.point_cache):
+        assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
+    bpy.ops.wm.save_as_mainfile(filepath=str(Path("dust.blend").resolve()))
 """], cwd=root, env=custom, check=True)
         self.assertTrue(self.cli("doctor", profile=custom)["enabled"])
+        if (root / "gas-skipped").exists():
+            self.skipTest("Volume delivery requires a Metal or Vulkan GPU")
         source = root / "dust.blend"
         self.assertEqual(self.cli("inspect", source, profile=custom)["intent"][0]["material"], "concrete_dust")
         old, = root.glob("physika_dust_*")
@@ -187,6 +213,11 @@ openvdb.read(str(folder / "dust_0000024.vdb"), "density")
             self.assertLess(baked.stat().st_size, source.stat().st_size + 5_000_000)
             self.assertFalse((root / ("blendcache_" + source.stem)).exists())
             self.assertFalse((root / ("blendcache_" + baked.stem)).exists())
+        missing = root / "missing-folder" / "out.blend"
+        error = self.cli("bake", source, "-o", missing, success=False)
+        self.assertEqual(error["code"], "bake.output_path")
+        self.assertIn("output", error["fix"])
+        self.assertFalse(missing.exists())
         before = baked.read_bytes()
         for args in ((), ("-o", baked)):
             error = self.cli("bake", source, *args, success=False)

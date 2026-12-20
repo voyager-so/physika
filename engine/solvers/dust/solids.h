@@ -19,11 +19,10 @@ class Solids {
   void retire(size_t id, const JPH::Body &, int end = 0);
   void begin_frame();
   void replace(size_t id, const JPH::Shape &shape);
-  void record(const Frame &poses);
+  JPH::Vec3 center(size_t id) const;
   void update(const Frame &poses, const Frame &animated, bool first, int offset = 0);
   void visit_bounds(const JPH::AABox &path, const std::function<void(const JPH::AABox &)> &visit) const;
   bool crossing(const JPH::Vec3 &from, const JPH::Vec3 &to, Hit &hit,
                 const std::function<bool(size_t)> &accept = {}) const;
-  bool move(XYZ start, XYZ &end, XYZ &velocity, float dt, float birth) const;
 };
 }

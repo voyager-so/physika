@@ -74,7 +74,10 @@ def build():
     host = (platform.system(), platform.machine().lower())
     target = {("Darwin", "arm64"): "macos-arm64", ("Linux", "x86_64"): "linux-x64",
               ("Windows", "amd64"): "windows-x64"}[host]
+    # Both check and release staging run the linked shader checks here,
+    # before copying executables into the extension.
     args = ["cmake", "-S", "engine", "-B", "engine/build", "-G", "Ninja",
+            f"-DPython3_EXECUTABLE={sys.executable}",
             "-DCMAKE_BUILD_TYPE=Release", "-DFETCHCONTENT_UPDATES_DISCONNECTED=ON"]
     blender = os.environ.get("BLENDER", "blender")
     if target == "linux-x64":
@@ -95,18 +98,24 @@ def build():
         if source.is_symlink() or (source / "api.py").is_symlink():
             raise ValueError(source)
         for name in ("LICENSE", "__init__.py", "blender_manifest.toml",
-                     "cache.py", "debris.py", "dust.py", "export.py", "fields.py", "fracture.py", "impact.py", "preview.py",
-                     "cut.py", "records.py", "relief.py", "schema.py", "physika_vsim.py", "identity.py", "intent_v2.py", "take.py"):
+                     "buoyancy.py", "liquid.py", "liquid_surface.py",
+                     "cache.py", "debris.py", "dust.py", "volume.py", "worker.py", "flipbook_render.py", "emitters.py", "manta_import.py", "manta_liquid.py", "cloth_import.py", "export.py", "field_data.py", "fields.py", "fracture.py", "impact.py", "preview.py",
+                     "cut.py", "records.py", "fabric.py", "relief.py", "schema.py", "physika_vsim.py", "identity.py", "intent_v2.py", "take.py"):
             if (source / name).is_symlink():
                 raise ValueError(name)
             shutil.copyfile(source / name, addon / name)
         version = platform_manifest(addon / "blender_manifest.toml", addon.name, target)
         if sys.argv[1:] and sys.argv[1:] != [version]:
             raise ValueError(f"Expected extension version {sys.argv[1]}, found {version}")
+        for name in ("publish.py", "flipbook.py"):
+            shutil.copyfile(Path("python/physika") / name, addon / name)
         build_api(source / "api.py", addon, version)
         binary = addon / "bin" / target
         binary.mkdir(parents=True)
         shutil.copy2(Path("engine/build") / engine, binary)
+        shutil.copy2(Path("engine/build") / engine.replace("physika_engine","liquid_study"),binary)
+
+        shutil.copy2(Path("engine/build") / engine.replace("physika_engine", "physika_cloth"), binary)
         shutil.copy2(Path("engine/build/physika_vsim_native.bin"), binary)
         for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE"):
             shutil.copyfile(Path("engine") / name, addon / "bin" / name)

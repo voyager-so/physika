@@ -16,7 +16,7 @@ def _standalone():
     from .take import Take, resume
 
     return dict(
-        Material=Material, Scene=Scene, Take=Take, resume=resume, Error=schema.Error, help=schema.help
+        Material=Material, Scene=Scene, Take=Take, resume=resume, Error=schema.Error, help=Scene.help
     )
 
 

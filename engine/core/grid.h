@@ -28,6 +28,7 @@ struct GridDecl {
   std::vector<FieldDecl> fields;
   uint32_t capacity = 0; // tiles
   std::optional<std::array<Key, 2>> clip;
+  uint32_t initial = UINT32_MAX; // host reservation, capped by capacity
 };
 struct Grid {
   explicit Grid(GridDecl);

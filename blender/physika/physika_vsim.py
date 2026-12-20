@@ -2,7 +2,7 @@
 """Packed little-endian Physika scenes and takes. No Blender or NumPy dependency."""
 
 import ctypes
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import json
 import platform
 import tempfile
@@ -79,15 +79,25 @@ def _hash(value):
     return bytes.fromhex(value)
 
 
+_KINDS = ("EMPTY", "BOX", "SPHERE", "CAPSULE", "CYLINDER", "CONVEX_HULL", "MESH", "COMPOUND")
+_SHAPE_HEADER = struct.Struct("<4I3d")
+
+
+def box_half_extents(data):
+    """Return local half dimensions only for analytic collision boxes."""
+    kind, _, count, children, *_ = _SHAPE_HEADER.unpack_from(data)
+    if kind == _KINDS.index("BOX") and count == 3 and not children:
+        return struct.unpack_from("<3f", data, _SHAPE_HEADER.size)
+
+
 def encode_shape(shape):
-    kinds = ("EMPTY", "BOX", "SPHERE", "CAPSULE", "CYLINDER", "CONVEX_HULL", "MESH", "COMPOUND")
-    kind = kinds.index(shape["kind"])
+    kind = _KINDS.index(shape["kind"])
     data = shape.get("data", ())
     children = shape.get("children", ())
     axis = shape.get("axis", 2)
     _require(0 <= axis <= 2, "Invalid shape axis")
     mean = shape.get("mean_square", (-1,) * 3)
-    result = bytearray(struct.pack("<4I3d", kind, axis, len(data), len(children), *mean))
+    result = bytearray(_SHAPE_HEADER.pack(kind, axis, len(data), len(children), *mean))
     result.extend(struct.pack(f"<{len(data)}f", *data))
     for c in children:
         _require(
@@ -257,7 +267,67 @@ def inspect(path):
     return _scan(Path(path), False)
 
 
-class Reader:
+class _Columns:
+    def _read(self, refs, k):
+        chunks = []
+        for r in refs:
+            pack = r["pack"]
+            _require(
+                pack == "scene"
+                or (pack.isascii() and pack.isdigit() and int(pack) <= k and pack == f"{int(pack):06d}"),
+                "Invalid pack",
+            )
+            _require(0 < r["bytes"] <= _BLOCK and r["offset"] >= 0, "Invalid block")
+            with (self.path / f"packs/{pack}.pack").open("rb") as file:
+                file.seek(r["offset"])
+                data = file.read(r["bytes"])
+            _require(len(data) == r["bytes"] and digest(data) == r["hash"], "Damaged block")
+            chunks.append(data)
+        return b"".join(chunks)
+
+    def column(self, k, table, name):
+        return self._read(self._frame(k)["tables"][table]["columns"][name], k)
+
+
+class PublishedColumns(_Columns):
+    """Read a local engine's atomically published ticks in order.
+
+    Check each block as it is consumed. Before accepting the result, validate
+    the complete take against the exact index bytes used during the bake.
+    """
+
+    def __init__(self, path, progress):
+        self.path = Path(path)
+        self._progress = iter(progress)
+        self._seen = {}
+        self._last = None
+
+    def _frame(self, k):
+        if self._last is None or self._last["tick"] != k:
+            _require(k == len(self._seen) and next(self._progress, None) == k, "Missing liquid frame")
+            name = f"ticks/{k:06d}.json"
+            raw = (self.path / name).read_bytes()
+            self._seen[name] = digest(raw)
+            self._last = _result(_native().physika_columns(raw, len(raw)))
+            _require(self._last["tick"] == k, "Wrong liquid frame")
+        return self._last
+
+    def column(self, k, table, name):
+        # The final schema scan has not run yet. Report malformed locations
+        # through the same bake error path as a damaged block.
+        try:
+            return super().column(k, table, name)
+        except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as error:
+            raise ValueError(f"Invalid {table}.{name} at tick {k}") from error
+
+    def finish(self):
+        _require(next(self._progress, None) is None, "Unexpected liquid frame")
+        checked = _scan(self.path, True)
+        _require(len(checked) == len(self._seen)+2 and self._seen.items() <= checked.items(),
+                 "Liquid take changed during bake")
+
+
+class Reader(_Columns):
     """Read individual columns without assembling a whole frame."""
 
     def __init__(self, path):
@@ -299,29 +369,39 @@ class Reader:
             self._last = self._json(f"ticks/{k:06d}.json", columns=columns)
         return self._last
 
-    def _read(self, refs, k):
-        chunks = []
-        for r in refs:
-            pack = r["pack"]
-            _require(
-                pack == "scene"
-                or (pack.isascii() and pack.isdigit() and int(pack) <= k and pack == f"{int(pack):06d}"),
-                "Invalid pack",
-            )
-            _require(0 < r["bytes"] <= _BLOCK and r["offset"] >= 0, "Invalid block")
-            with (self.path / f"packs/{pack}.pack").open("rb") as file:
-                file.seek(r["offset"])
-                data = file.read(r["bytes"])
-            _require(len(data) == r["bytes"] and digest(data) == r["hash"], "Damaged block")
-            chunks.append(data)
-        return b"".join(chunks)
-
-    def column(self, k, table, name):
-        return self._read(self._frame(k)["tables"][table]["columns"][name], k)
-
     def field(self, k, grid, name):
         row = self._frame(k)["grids"][grid]
         return self._read(row["keys"] if name == "keys" else row["fields"][name], k)
+
+    @cached_property
+    def _liquid_exclusions(self):
+        keys = {r["targets"][0] for r in self.manifest["intent"] if r["kind"] == "liquid"}
+        return {int(o["piece"]) for o in self.manifest["objects"] if o["key"] in keys}
+
+    @cached_property
+    def _collision_boxes(self):
+        return {}
+
+    def box_instances(self, tick):
+        """Yield poses, scales and half extents of collision boxes."""
+        if "pieces" not in self.manifest["schemas"]:
+            return
+
+        def read(key, fmt):
+            return struct.iter_unpack("<"+fmt, self.column(tick, "pieces", key))
+
+        sizes = self._collision_boxes
+        for (key,), (flags,), (proto,), scale, p, q in zip(
+            read("id", "Q"), read("flags", "I"), read("proto", "I"),
+            read("scale", "3f"), read("P", "3f"), read("orient", "4f"), strict=True
+        ):
+            if not flags & 1 or key in self._liquid_exclusions:
+                continue
+            asset = self.manifest["prototypes"][proto]["collision"]
+            if asset not in sizes:
+                sizes[asset] = box_half_extents(self.asset(asset)) if asset else None
+            if sizes[asset] is not None:
+                yield p, q, scale, sizes[asset]
 
     def asset(self, key):
         data = self._read(self.scene["assets"][key], -1)

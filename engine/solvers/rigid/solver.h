@@ -9,8 +9,6 @@
 
 namespace physika::debris { class Population; }
 namespace physika::rigid {
-inline constexpr unsigned scratch_bytes = 1024u * 1024u * 1024u;
-
 struct Stats {
   size_t constraints = 0, recoveries = 0;
   std::vector<size_t> emitted_chips;
@@ -37,15 +35,34 @@ class Solver {
   // Zero-based interval from sample to sample + 1, then each substep in order.
   using Sample = std::function<void(int)>;
   void checkpoint(core::Checkpoint &, int tick, const Sample &);
+  dust::XYZ local_center(size_t piece) const;
+  using Hit = std::function<void(size_t, float, dust::XYZ, dust::XYZ)>;
+  struct Pose { dust::XYZ center; std::array<float,4> rotation; };
+  struct Beam { int face; float u,v,half; };
+  struct Front {
+    size_t outlet;
+    dust::XYZ origin;
+    float strength, speed;
+    double start;
+    std::vector<Beam> open;
+  };
+  size_t blast_count() const;
+  std::vector<Pose> blast_poses() const;
+  static constexpr float blast_samples=16;
+  bool blast(Front&, const std::vector<Pose>& before, double begin, double end,
+             const Hit&, float samples=blast_samples, uint64_t budget=UINT64_MAX,
+             uint64_t first_hit_bytes=0) const;
+  void pressure(size_t piece, std::array<float,3> impulse, std::array<float,3> moment, double closing, double magnitude,
+                      dust::XYZ blast, dust::XYZ spin_load);
   void begin_frame(int sample);
-  void step(int sample, int substep, const HostSampler &);
+  void step(int sample, int substep, const HostSampler &, float start);
   std::vector<dust::Event> take_dust();
-  dust::Solids &solids();
   std::vector<Shard> births();
   Frame shards() const;
   size_t live_shards() const;
   uint64_t shard_bytes() const;
-  std::vector<dust::Event> reports();
+  uint64_t contact_bytes() const;
+  std::vector<dust::Event> &reports();
   void sample_pose(size_t i, Xform pose, Xform relative, int mode);
   void sample_inputs(int tick, Changes);
   struct Motion {
